@@ -1,7 +1,7 @@
 -- openmem 记忆中枢 schema (P0)
 -- 独立库 openmem @ postgresql-x64-15，不碰 wiki 库
 
--- 核心记忆表：k=知识(Knowledge) m=记忆(Memory) p=提示词库 w=工作内容隔离区(工地/光伏)
+-- 核心记忆表：k=知识(Knowledge) m=记忆(Memory) p=提示词库 w=领域隔离池(某业务/项目专有资料)
 CREATE TABLE IF NOT EXISTS memory_entries (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   layer            text NOT NULL CHECK (layer IN ('k','m','p','w')),

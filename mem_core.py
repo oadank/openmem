@@ -1234,9 +1234,9 @@ def cmd_search(a):
          "elapsed_ms": int((time.time() - t0) * 1000)})
 
 # ── 工作内容隔离区（layer='w'，2026-11-20 老大工单）─────────────────
-# 工地/光伏技术业务专用池，与经验记忆(k/m)、提示词库(p)彻底分池。
+# 领域隔离池：某个业务/项目领域的专有资料，与经验记忆(k/m)、提示词库(p)彻底分池。
 # 🔴 layer 写死 'w'，不接调用参数（照提示词库 layer='p' 的隔离范式）。
-# 🔴 不走 mh_write 的三道闸门（票制/查重/重复）：这里记录的是工地事实，不是记笔记；
+# 🔴 不走 mh_write 的三道闸门（票制/查重/重复）：这里记录的是领域业务事实，不是记笔记；
 #    仅保留 content_hash 精确去重（靠 memory_entries (source, content_hash) 唯一索引）。
 
 WORK_CATS = ("technical", "acceptance", "material", "drawing")
@@ -1267,7 +1267,7 @@ def cmd_work_write(a):
     row = cur.fetchone()
     conn.commit(); cur.close(); conn.close()
     res = {"ok": True, "id": str(row[0]), "inserted": bool(row[1]), "layer": "w",
-           "pool": "work(工地/光伏)", "category": a.category, "cred_masked": _cred_hits}
+           "pool": "work(领域隔离)", "category": a.category, "cred_masked": _cred_hits}
     if str(row[2]) != "w":
         res["warn"] = ("同 source+content_hash 已有一条属于 layer=%s；本次只更新了内容，"
                        "没有改它的 layer（避免把普通记忆误迁进工作池）。如确要迁移请用 "
@@ -1311,7 +1311,7 @@ def cmd_work_list(a):
                       "preview": (r[3] or "")[:160], "tags": r[4],
                       "created_at": r[5].isoformat()})
     cur.close(); conn.close()
-    out({"ok": True, "pool": "work(工地/光伏)", "total": total, "categories": cats,
+    out({"ok": True, "pool": "work(领域隔离)", "total": total, "categories": cats,
          "filter_category": cat, "count": len(items), "items": items})
 
 
@@ -2818,7 +2818,7 @@ def main():
     s.set_defaults(func=lambda a: cmd_search(_tags(a)))
 
     # ── 工作内容隔离区（layer='w'，2026-11-20 老大工单）────────────
-    ww = sub.add_parser("work_write", help="工地/光伏工作池写入（layer='w' 写死，免闸门，content_hash 去重）")
+    ww = sub.add_parser("work_write", help="领域隔离池写入（layer='w' 写死，免闸门，content_hash 去重）")
     ww.add_argument("--content", required=True)
     ww.add_argument("--source", required=True, help="写入方 agent 名")
     ww.add_argument("--category", default="technical",
@@ -2828,7 +2828,7 @@ def main():
     ww.add_argument("--pinned", action="store_true")
     ww.set_defaults(func=lambda a: cmd_work_write(_tags(a)))
 
-    ws = sub.add_parser("work_search", help="工地/光伏工作池检索（layer='w' 写死，不混 k/m）")
+    ws = sub.add_parser("work_search", help="领域隔离池检索（layer='w' 写死，不混 k/m）")
     ws.add_argument("--query", required=True)
     ws.add_argument("--category", default="", help="限定二级分类")
     ws.add_argument("--source", default="")

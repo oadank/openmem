@@ -18,7 +18,7 @@
  *   mh_skill   写入规矩（写入闸门第 1 关的准入入口；默认全文，topic= 按节分发，坑表恒附、铁律随写类节附）
  *   mh_tools_list / mh_status
  *   mh_reminder_set / mh_reminder_list / mh_reminder_done  跨 agent 提醒（reminders 表）
- *   mh_w_write / mh_w_search / mh_w_list  工地/光伏工作内容隔离区（layer='w'，与 k/m/p 分池）
+ *   mh_w_write / mh_w_search / mh_w_list  领域隔离池（layer='w'，与 k/m/p 分池）
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -136,7 +136,7 @@ function createOpenmemServer() {
     {
       id: z.string().regex(/^[0-9a-fA-F][0-9a-fA-F-]{4,34}[0-9a-fA-F]$/).describe('条目 id：完整 36 位 uuid，或 ≥6 位十六进制短 id（唯一前缀服务端自动解析）'),
       content: z.string().min(1).max(20000).optional().describe('新内容（给了就整条替换并重算向量）'),
-      layer: z.enum(['k', 'm', 'w']).optional().describe("换层：k/m=记忆，w=工地工作池（迁移存量用）。改成 w 前请确认内容确属工地/光伏业务"),
+      layer: z.enum(['k', 'm', 'w']).optional().describe("换层：k/m=记忆，w=领域隔离池（迁移存量用）。改成 w 前请确认内容确属某业务领域的专有资料"),
       source: z.string().max(100).optional(),
       tags: z.array(z.string()).optional().describe('给了就整组替换，不给则不动'),
       confidence: z.number().min(0).max(1).optional(),
@@ -404,9 +404,9 @@ function createOpenmemServer() {
           { tool: 'mh_reminder_list', intent: '按状态查提醒（active/done/all）', triggers: ['提醒清单', '还有哪些没做'], arg: 'status=active' },
           { tool: 'mh_reminder_done', intent: '老大确认做完了 → 关闭提醒（带 repeat 自动排下一期）', triggers: ['做完了', '收到', '关掉这条提醒'], arg: 'id（uuid 或 ≥6 位前缀）' },
           { tool: 'mh_reminder_scan', intent: '主动扫一次到期提醒并登记通知（无钩子客户端用）', triggers: ['今天有什么提醒', '扫一下提醒'], arg: 'channel=chat / feishu' },
-          { tool: 'mh_w_write', intent: '把工地/光伏技术业务结论写进工作内容隔离区（layer=w，与经验记忆分池，免闸门）', triggers: ['记一条工地规则', '存光伏技术口径', '把这条验收标准存起来', '写进工作区'], arg: 'content + source + category(technical/acceptance/material/drawing)' },
-          { tool: 'mh_w_search', intent: '只搜工地/光伏工作池（layer=w）；碰工地类问题先来这里', triggers: ['立柱拼接怎么规定的', '验收标准是什么', '图集 790', '钢管裁切'], arg: 'query + 可选 category' },
-          { tool: 'mh_w_list', intent: '按二级分类翻工作池目录', triggers: ['工作区有哪些内容', '工地记录目录', '按分类列一下'], arg: '可选 category' }
+          { tool: 'mh_w_write', intent: '把某个业务领域的专有资料写进领域隔离池（layer=w，与经验记忆分池，免闸门）', triggers: ['记一条行业规则', '存项目技术口径', '把这条验收标准存起来', '写进工作区'], arg: 'content + source + category(technical/acceptance/material/drawing)' },
+          { tool: 'mh_w_search', intent: '只搜领域隔离池（layer=w）；碰该领域专有问题先来这里', triggers: ['这个工艺怎么规定的', '验收标准是什么', '物料规格表', '图纸说明'], arg: 'query + 可选 category' },
+          { tool: 'mh_w_list', intent: '按二级分类翻领域隔离池目录', triggers: ['工作区有哪些内容', '领域资料目录', '按分类列一下'], arg: '可选 category' }
         ];
         // 开场自查广播：提醒是「跨 agent 共享的待办」，任何 agent 接上就该主动看一眼
         const reminder_hint = {
@@ -601,13 +601,13 @@ function createOpenmemServer() {
     });
 
   // ── 工作内容隔离区（mh_w_*，layer='w'，2026-11-20 老大工单）────────
-  // 🔴 工地/光伏技术业务专用池。layer='w' 在 mem_core 里写死，本层不接受 layer 参数；
+  // 🔴 领域隔离池。layer='w' 在 mem_core 里写死，本层不接受 layer 参数；
   //    mh_search 的 layer 枚举仍是 k/m，所以这一池天然不出现在默认检索里（隔离核心）。
-  const W_CATS = "category=二级分类（technical 施工工艺 / acceptance 验收标准 / material 物料规格 / drawing 图纸索引）；新增分类需同时改 mem_core.py 的 WORK_CATS、本描述与 RULES.md「工作内容隔离区」一节";
+  const W_CATS = "category=二级分类（technical 技术规范 / acceptance 验收标准 / material 物料规格 / drawing 图纸资料）；新增分类需同时改 mem_core.py 的 WORK_CATS、本描述与 RULES.md「领域隔离池」一节";
 
-  s.tool('mh_w_write', '【工作区·写入】工地/光伏技术业务专用池（layer=w），与经验记忆(k/m)、提示词库(p)彻底分池。🔴 普通 AI 开发知识别写这里——开发类结论仍用 mh_write。免闸门（不用 mh_skill 领票、不做语义查重），只保留内容精确去重；source 必填=写入方 agent 名。' + W_CATS,
+  s.tool('mh_w_write', '【领域池·写入】某个业务/项目领域的专有资料池（layer=w），与通用记忆(k/m)、提示词库(p)彻底分池。🔴 通用 AI 开发知识别写这里——通用结论仍用 mh_write。免闸门（不用 mh_skill 领票、不做语义查重），只保留内容精确去重；source 必填=写入方 agent 名。' + W_CATS,
     {
-      content: z.string().min(1).max(20000).describe('工地/光伏业务内容正文（施工规则、验收口径、物料规格、图纸索引）'),
+      content: z.string().min(1).max(20000).describe('领域业务内容正文（技术规范、验收口径、物料规格、图纸索引）'),
       source: z.string().min(1).max(100).describe('写入方 agent 名，如 workbuddy / reasonix'),
       category: z.string().max(40).default('technical').describe(W_CATS),
       tags: z.array(z.string()).default([]).describe('标签列表'),
@@ -624,9 +624,9 @@ function createOpenmemServer() {
       } catch (e) { return T(`工作区写入失败: ${e.message}`, true); }
     });
 
-  s.tool('mh_w_search', '【工作区·检索】只在工地/光伏工作池（layer=w）里搜，绝不混入经验记忆与提示词。🔴 碰工地/光伏/图集/立柱/钢管/验收类问题先来这里，用 mh_search 搜不到这些内容。',
+  s.tool('mh_w_search', '【领域池·检索】只在领域隔离池（layer=w）里搜，绝不混入通用记忆与提示词。🔴 碰某领域专有规范/验收/物料/图纸问题先来这里，用 mh_search 搜不到这些内容。',
     {
-      query: z.string().min(1).max(2000).describe('要找什么工地/光伏内容'),
+      query: z.string().min(1).max(2000).describe('要找什么领域专有内容'),
       category: z.string().max(40).optional().describe('限定二级分类：technical / acceptance / material / drawing'),
       tags: z.array(z.string()).default([]),
       top_k: z.number().min(1).max(50).default(10),
@@ -654,7 +654,7 @@ function createOpenmemServer() {
       } catch (e) { return T(`工作区检索失败: ${e.message}`, true); }
     });
 
-  s.tool('mh_w_list', '【工作区·目录】列出工地/光伏工作池（layer=w）的二级分类与条目预览，按分类翻目录用。不传 category 返回全部分类统计 + 最近条目。',
+  s.tool('mh_w_list', '【领域池·目录】列出领域隔离池（layer=w）的二级分类与条目预览，按分类翻目录用。不传 category 返回全部分类统计 + 最近条目。',
     {
       category: z.string().max(40).optional().describe('只看某个二级分类：technical / acceptance / material / drawing'),
       top_k: z.number().min(1).max(200).default(50).describe('最多列多少条')
