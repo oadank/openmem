@@ -58,6 +58,21 @@ const PYTHON = process.env.OPENMEM_PYTHON || 'python';
 const CORE = join(__dirname, 'mem_core.py');
 if (!existsSync(CORE)) { console.error(`[openmem] 内核缺失: ${CORE}`); process.exit(1); }
 
+// 读请求体：必须按 Buffer 收集后一次性 UTF-8 解码。
+// 逐块 body += chunk 会把跨块的多字节字符拆成 U+FFFD（长中文写入静默变乱码）。
+const BODY_MAX_BYTES = 48 * 1024 * 1024;
+async function readBodyText(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > BODY_MAX_BYTES) throw new Error('请求体过大');
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 function runCore(subArgs, timeout = 120000) {
   return new Promise((resolve, reject) => {
     const proc = spawn(PYTHON, [CORE, ...subArgs], {
@@ -65,7 +80,11 @@ function runCore(subArgs, timeout = 120000) {
       timeout,
       env: { ...process.env, PYTHONUTF8: '1' }
     });
+    // 必须 setEncoding('utf8') 后拼：直接 += Buffer 会按块各自解码，
+    // 多字节 UTF-8 跨块时被截成 U+FFFD，长中文结果静默损坏。
     let stdout = '', stderr = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
     proc.stdout.on('data', d => { stdout += d; });
     proc.stderr.on('data', d => { stderr += d; });
     proc.on('close', code => {
@@ -910,8 +929,12 @@ async function main() {
       if (sid && sessions.has(sid)) {
         const s = sessions.get(sid);
         s.lastSeen = Date.now();
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        let body;
+        try { body = await readBodyText(req); }
+        catch (e) {
+          try { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Invalid request body: ' + e.message } })); } catch {}
+          return;
+        }
         let pb;
         try { pb = JSON.parse(body); } catch { pb = undefined; }
         patchAcceptHeader(req);
@@ -931,8 +954,12 @@ async function main() {
       // ② 其他请求 → 无状态模式（原行为：WorkBuddy/codex/claude/reasonix 等客户端每次裸调
       //    tools/call 不带 sid，无状态 transport 跳过初始化检查直接处理。若也走有 session
       //    模式，新建 server 未 initialize 就收 tools/call 会报 "Server not initialized"）
-      let body = '';
-      for await (const chunk of req) body += chunk;
+      let body;
+      try { body = await readBodyText(req); }
+      catch (e) {
+        try { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Invalid request body: ' + e.message } })); } catch {}
+        return;
+      }
       let parsedBody;
       try { parsedBody = JSON.parse(body); } catch { parsedBody = undefined; }
 
