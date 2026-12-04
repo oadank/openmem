@@ -1234,6 +1234,105 @@ def api_tool_create(name, description="", prompt="", interval="1 day"):
     except Exception:
         return {"ok": False, "error": "内核输出无法解析", "raw": buf.getvalue()[-500:]}
 
+def _rem_call(fn, ns):
+    """调用 mem_core 的 reminder_* 命令并取回它 print 的 JSON。
+    mem_core 的命令统一走 out() 往 stdout 打一行 JSON，这里重定向接住（同 api_tool_answer 的套路）。"""
+    import io, contextlib
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            fn(ns)
+        return json.loads(buf.getvalue() or "{}")
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def api_reminders(status="all", q=""):
+    """提醒清单（网页控制台用，2026-12-03）。
+
+    与 MCP 的 mh_reminder_list 同一个内核命令，但多给页面三样东西：
+    - days_left（内核已算）
+    - due_alert：这条现在就该提醒了（days_left <= advance_days）—— 判断口径与
+      mem_core._DUE_WHERE 完全一致，页面上的"该提醒了"红点不会跟钩子/skill 对不上
+    - _counts：active / done / cancelled / 逾期 / 该提醒 的条数，供顶栏徽标直接显示
+    """
+    res = _rem_call(mc.cmd_reminder_list, argparse.Namespace(status=status or "all", due_before=""))
+    if not res.get("ok"):
+        return res
+    ql = (q or "").strip().lower()
+    items = res.get("reminders") or []
+    counts = {"all": 0, "active": 0, "done": 0, "cancelled": 0, "overdue": 0, "alerting": 0}
+    for d in items:
+        st = d.get("status") or "active"
+        counts["all"] += 1
+        counts[st] = counts.get(st, 0) + 1
+        left = d.get("days_left", 0)
+        adv = int(d.get("advance_days") or 0)
+        d["due_alert"] = bool(st == "active" and left <= adv)
+        if st == "active":
+            if left < 0:
+                counts["overdue"] += 1
+            if d["due_alert"]:
+                counts["alerting"] += 1
+    if ql:
+        items = [d for d in items
+                 if ql in (d.get("title") or "").lower() or ql in (d.get("detail") or "").lower()]
+    res["reminders"] = items
+    res["_counts"] = counts
+    return res
+
+
+def api_reminder_create(body):
+    """网页新建提醒。字段同 mh_reminder_set，created_by 固定 web-console（网页就是老大本人）。"""
+    ns = argparse.Namespace(
+        title=(body.get("title") or "").strip(),
+        due_date=(body.get("due_date") or "").strip(),
+        detail=body.get("detail") or "",
+        repeat=(body.get("repeat") or ""),
+        advance_days=int(body.get("advance_days") or 0),
+        created_by=body.get("created_by") or "web-console",
+    )
+    return _rem_call(mc.cmd_reminder_set, ns)
+
+
+def api_reminder_update(body):
+    """网页改提醒（只改传了的字段）。body 里没有的键传 None，内核就当"不动"。"""
+    ns = argparse.Namespace(
+        id=(body.get("id") or "").strip(),
+        title=body.get("title"),
+        detail=body.get("detail"),
+        due_date=body.get("due_date"),
+        repeat=body.get("repeat"),
+        advance_days=(int(body["advance_days"]) if body.get("advance_days") is not None else None),
+        status=body.get("status"),
+    )
+    return _rem_call(mc.cmd_reminder_update, ns)
+
+
+def api_reminder_done(body):
+    """网页勾掉一条（= 做完）。带 repeat 的会按原逻辑自动排下一期。"""
+    ns = argparse.Namespace(id=(body.get("id") or "").strip(),
+                            no_next=bool(body.get("no_next")))
+    return _rem_call(mc.cmd_reminder_done, ns)
+
+
+def api_reminder_delete(id_):
+    """网页物理删除一条（页面必须先二次确认）。"""
+    return _rem_call(mc.cmd_reminder_delete, argparse.Namespace(id=(id_ or "").strip()))
+
+
+def api_reminder_scan(channel="chat", agent="web"):
+    """到期扫描（2026-12-03 加）：给没有本地 Python 的客户端（如 GS 上的 reasonix）用。
+
+    复用内核 reminder_scan：只返回「已到期或进入提前提醒窗口」且**今天该通道还没通知过**的条目，
+    写入 reminder_notices 去重（同一天同一通道同一条只响一次）。
+    跨机客户端只需 GET /api/reminder/scan?channel=chat:reasonix&agent=reasonix。
+    """
+    return _rem_call(mc.cmd_reminder_scan,
+                     argparse.Namespace(channel=channel or "chat",
+                                        agent=agent or "web", dry=False))
+
+
 def api_onboarding():
     """入职包 v2（2026-09-15 老大拍板）：≤15 行路标版，不再全文倾倒。
     新人拿到后的动作 = 把路标誊进自己的人设/记忆文件，下次带记忆入职。
@@ -1391,6 +1490,10 @@ class Handler(BaseHTTPRequestHandler):
                         self._send(200, {"session_id": turns[0]["id"], "turns": turns})
                 else:
                     self._send(404, {"error": "not found"})
+            elif p == "/api/reminders":
+                self._send(200, api_reminders(g("status", "all"), g("q", "")))
+            elif p == "/api/reminder/scan":
+                self._send(200, api_reminder_scan(g("channel", "chat"), g("agent", "web")))
             elif p == "/api/health":
                 self._send(200, {"ok": True, "service": "openmem-web", "port": PORT})
             else:
@@ -1416,6 +1519,8 @@ class Handler(BaseHTTPRequestHandler):
                 n = cur.rowcount
                 conn.commit(); cur.close(); conn.close()
                 self._send(200, {"ok": n > 0, "deleted": hid})
+            elif u.path == "/api/reminder":
+                self._send(200, api_reminder_delete(qs.get("id", [""])[0]))
             else:
                 self._send(404, {"error": "not found"})
         except Exception as e:
@@ -1457,6 +1562,12 @@ class Handler(BaseHTTPRequestHandler):
                     mode = "safe"
                 thr = body.get("threshold_small")
                 self._send(200, gov_start_job(mode=mode, threshold_small=thr))
+            elif u.path == "/api/reminder/create":
+                self._send(200, api_reminder_create(body))
+            elif u.path == "/api/reminder/update":
+                self._send(200, api_reminder_update(body))
+            elif u.path == "/api/reminder/done":
+                self._send(200, api_reminder_done(body))
             elif u.path == "/api/agent/research":
                 # 手动派研究智能体（用户点按钮才触发，绝不自动查）
                 # 过程实时推送（SSE）：工具层/思考层/文本层全部转发给前端

@@ -18,6 +18,7 @@
  *   mh_skill   写入规矩（写入闸门第 1 关的准入入口；默认全文，topic= 按节分发，坑表恒附、铁律随写类节附）
  *   mh_tools_list / mh_status
  *   mh_reminder_set / mh_reminder_list / mh_reminder_done  跨 agent 提醒（reminders 表）
+ *   mh_w_write / mh_w_search / mh_w_list  工地/光伏工作内容隔离区（layer='w'，与 k/m/p 分池）
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -28,7 +29,7 @@ import { appendFileSync } from 'fs';
 import { spawn } from 'child_process';
 import { createServer } from 'http';
 import { randomUUID } from 'crypto';
-import { existsSync, readFileSync, readdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, unlinkSync, statSync, createReadStream } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -116,8 +117,7 @@ function createOpenmemServer() {
     {
       id: z.string().regex(/^[0-9a-fA-F][0-9a-fA-F-]{4,34}[0-9a-fA-F]$/).describe('条目 id：完整 36 位 uuid，或 ≥6 位十六进制短 id（唯一前缀服务端自动解析）'),
       content: z.string().min(1).max(20000).optional().describe('新内容（给了就整条替换并重算向量）'),
-      layer: z.enum(['k', 'm']).optional(),
-      category: z.string().max(100).optional(),
+      layer: z.enum(['k', 'm', 'w']).optional().describe("换层：k/m=记忆，w=工地工作池（迁移存量用）。改成 w 前请确认内容确属工地/光伏业务"),
       source: z.string().max(100).optional(),
       tags: z.array(z.string()).optional().describe('给了就整组替换，不给则不动'),
       confidence: z.number().min(0).max(1).optional(),
@@ -240,7 +240,40 @@ function createOpenmemServer() {
       catch (e) { return T(`关闭提醒失败: ${e.message}`, true); }
     });
 
-  s.tool('mh_reminder_scan', '【提醒·到期扫描】没有 UserPromptSubmit 钩子的客户端（飞书 bot / CLI）用这个主动扫一次：返回「已到期或进入提前提醒窗口」的提醒，并标记今天已通知过（同一天同一通道同一条只响一次）。channel="chat" 只登记不推送（给自己塞进上下文用）；channel="feishu" 会额外以 WorkBuddy bot 身份推老大飞书私聊。钩子已自动调用，人一般不用调。',
+  s.tool('mh_reminder_update', '【提醒·修改】原地改一条提醒，只改传了的字段（title/detail/due_date/repeat/advance_days/status），未传的保持不动。status 只能 active|cancelled（要标记做完用 mh_reminder_done，它会按 repeat 自动排下一期）。id 支持完整 uuid 或 ≥6 位前缀。',
+    {
+      id: z.string().min(6).max(64).describe('提醒 id：完整 uuid 或 ≥6 位十六进制前缀'),
+      title: z.string().max(300).optional().describe('新的提醒内容'),
+      detail: z.string().max(4000).optional().describe('新的备注；传空串=清空'),
+      due_date: z.string().max(32).optional().describe('新的到期日 YYYY-MM-DD'),
+      repeat: z.enum(['', 'once', 'weekly', 'monthly', 'yearly']).optional().describe('重复方式；传空串=一次性'),
+      advance_days: z.number().int().min(0).max(365).optional().describe('提前多少天开始提醒'),
+      status: z.enum(['active', 'cancelled']).optional().describe('active=待办/cancelled=取消（可随时改回）')
+    },
+    async (p) => {
+      try {
+        const a = ['reminder_update', '--id', p.id];
+        if (p.title !== undefined) a.push('--title', p.title);
+        if (p.detail !== undefined) a.push('--detail', p.detail);
+        if (p.due_date !== undefined) a.push('--due_date', p.due_date);
+        if (p.repeat !== undefined) a.push('--repeat', p.repeat);
+        if (p.advance_days !== undefined) a.push('--advance_days', String(p.advance_days));
+        if (p.status !== undefined) a.push('--status', p.status);
+        return J(parseCore(await runCore(a, 60000)));
+      } catch (e) { return T(`修改提醒失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_reminder_delete', '🔴【提醒·删除】物理删除一条提醒，**不可恢复**（连同它的通知台账；子条的 parent_id 会被解开）。只是想不提醒了，请优先用 mh_reminder_update(status="cancelled") 或 mh_reminder_done。调用前必须跟老大确认 id。',
+    {
+      id: z.string().min(6).max(64).describe('提醒 id：完整 uuid 或 ≥6 位十六进制前缀')
+    },
+    async (p) => {
+      try {
+        return J(parseCore(await runCore(['reminder_delete', '--id', p.id], 60000)));
+      } catch (e) { return T(`删除提醒失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_reminder_scan', '【提醒·到期扫描】没有 UserPromptSubmit 钩子的客户端（飞书 bot / CLI）用这个主动扫一次：返回「已到期或进入提前提醒窗口」的提醒，并标记今天已通知过（同一天同一通道同一条只响一次）。channel="chat" 只登记不推送（给自己塞进上下文用）；channel="feishu" 会额外以 WorkBuddy bot 身份推老大飞书私聊。钩子已自动调用，人一般不用调。返回最多 5 条（fresh 已封顶），超出的看 fresh_count 与 text 末行。',
     {
       channel: z.string().max(60).default('chat').describe('通知通道，也是当日去重键：chat / mcp:<你的名> / feishu'),
       agent: z.string().max(100).optional().describe('谁在扫（留痕）'),
@@ -351,7 +384,10 @@ function createOpenmemServer() {
           { tool: 'mh_reminder_set', intent: '记一条「到日子要做的事」当提醒', triggers: ['提醒我', '记个待办', 'X 号要做 Y', '别忘了'], arg: 'title + due_date(YYYY-MM-DD) + created_by' },
           { tool: 'mh_reminder_list', intent: '按状态查提醒（active/done/all）', triggers: ['提醒清单', '还有哪些没做'], arg: 'status=active' },
           { tool: 'mh_reminder_done', intent: '老大确认做完了 → 关闭提醒（带 repeat 自动排下一期）', triggers: ['做完了', '收到', '关掉这条提醒'], arg: 'id（uuid 或 ≥6 位前缀）' },
-          { tool: 'mh_reminder_scan', intent: '主动扫一次到期提醒并登记通知（无钩子客户端用）', triggers: ['今天有什么提醒', '扫一下提醒'], arg: 'channel=chat / feishu' }
+          { tool: 'mh_reminder_scan', intent: '主动扫一次到期提醒并登记通知（无钩子客户端用）', triggers: ['今天有什么提醒', '扫一下提醒'], arg: 'channel=chat / feishu' },
+          { tool: 'mh_w_write', intent: '把工地/光伏技术业务结论写进工作内容隔离区（layer=w，与经验记忆分池，免闸门）', triggers: ['记一条工地规则', '存光伏技术口径', '把这条验收标准存起来', '写进工作区'], arg: 'content + source + category(technical/acceptance/material/drawing)' },
+          { tool: 'mh_w_search', intent: '只搜工地/光伏工作池（layer=w）；碰工地类问题先来这里', triggers: ['立柱拼接怎么规定的', '验收标准是什么', '图集 790', '钢管裁切'], arg: 'query + 可选 category' },
+          { tool: 'mh_w_list', intent: '按二级分类翻工作池目录', triggers: ['工作区有哪些内容', '工地记录目录', '按分类列一下'], arg: '可选 category' }
         ];
         // 开场自查广播：提醒是「跨 agent 共享的待办」，任何 agent 接上就该主动看一眼
         const reminder_hint = {
@@ -374,6 +410,89 @@ function createOpenmemServer() {
   // 与经验记忆彻底分池：写死 layer='p'，默认 mh_search 检索不到它们（见 mem_core _filters）。
   // 正文仍以 git prompt-lib 为真源，这里只存「索引卡 + 评分 + 定位」，kind 即 category。
   const PR_KINDS = "kind=提示词类别（按 媒体类型_内容大类_子类 命名，如 img_scene_xianxia / vid_h3 / img_char_sfw）；media_type=img图片/vid视频/mus音乐，content_class=scene场景/char人物/animal动物/object器物；用新类别先与老大确认";
+
+// ── 媒体库（2026-11-30 内置）────────────────────────────
+  s.tool('mh_media_put', '【媒体·入库】把一张图片/一段视频/一个文件收进 openmem 内置媒体库（文件落 media_store/，元数据进 media_assets 表，sha256 自动去重）。path 传服务端本地绝对路径；也可以先在任意机器上传到 POST /media/upload。🔴 图片/视频不要塞进 mh_write 正文（正文只存路径，媒体走这里）。',
+    {
+      file: z.string().min(1).describe('服务端（LeCoo）本地文件绝对路径，如 C:\\\\Users\\\\oadan\\\\Pictures\\\\a.jpg'),
+      source: z.string().max(100).default('mcp').describe('谁放进来的（agent 名）'),
+      title: z.string().max(300).optional().describe('标题，默认用文件名'),
+      caption: z.string().max(4000).optional().describe('描述/说明（会参与语义检索，写清楚内容）'),
+      tags: z.array(z.string()).default([]).describe('标签'),
+      owner: z.string().max(100).optional().describe('归属人/设备，如 阿丹 / GS'),
+      entry_id: z.string().optional().describe('可选：关联到某条记忆的 id'),
+      force: z.boolean().default(false).describe('同 sha256 已存在时仍新增一条')
+    },
+    async (p) => {
+      try {
+        const a = ['media_put', '--file', p.file, '--source', p.source,
+          '--tags', (p.tags || []).join(',')];
+        if (p.title) a.push('--title', p.title);
+        if (p.caption) a.push('--caption', p.caption);
+        if (p.owner) a.push('--owner', p.owner);
+        if (p.entry_id) a.push('--entry-id', p.entry_id);
+        if (p.force) a.push('--force');
+        const r = parseCore(await runCore(a));
+        if (r && r.asset) r.asset.url_full = `http://100.108.133.82:3466${r.asset.url}`;
+        return J(r);
+      } catch (e) { return T(`媒体入库失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_get', '【媒体·取元数据】按 id（完整 uuid 或 ≥6 位短前缀）取一件媒体的元数据 + 公网/tailnet 可访问的直链 URL。要**看图/看视频内容本身**，拿返回的 url_full 去 fetch 或直接打开即可（任何机器都通）。',
+    { id: z.string().min(6) },
+    async (p) => {
+      try {
+        const r = parseCore(await runCore(['media_get', '--id', p.id, '--count-hit']));
+        if (r && r.asset) r.asset.url_full = `http://100.108.133.82:3466${r.asset.url}`;
+        return J(r);
+      } catch (e) { return T(`取媒体失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_search', '【媒体·检索】按语义/关键词搜媒体库（图片、视频、音频、文档统一一个池）。中文描述直接搜（如「电动车激活码」「身份证正面」「年会视频」），走本机 BGE 向量。返回每项带 url_full 直链。',
+    {
+      query: z.string().default('').describe('找什么；留空=按时间倒序列目录'),
+      kind: z.enum(['image', 'video', 'audio', 'doc', 'other']).optional().describe('限定类型'),
+      tags: z.array(z.string()).default([]),
+      top_k: z.number().min(1).max(50).default(10)
+    },
+    async (p) => {
+      try {
+        const a = ['media_search', '--query', p.query || '', '--top_k', String(p.top_k),
+          '--tags', (p.tags || []).join(',')];
+        if (p.kind) a.push('--kind', p.kind);
+        const r = parseCore(await runCore(a));
+        if (r && r.items) r.items.forEach(i => { i.url_full = `http://100.108.133.82:3466${i.url}`; });
+        return J(r);
+      } catch (e) { return T(`媒体检索失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_list', '【媒体·目录】列媒体库最近的条目（按时间倒序），带直链 URL。查「媒体库里都有什么」用这个。',
+    {
+      kind: z.enum(['image', 'video', 'audio', 'doc', 'other']).optional(),
+      limit: z.number().min(1).max(200).default(50)
+    },
+    async (p) => {
+      try {
+        const a = ['media_list', '--limit', String(p.limit)];
+        if (p.kind) a.push('--kind', p.kind);
+        const r = parseCore(await runCore(a));
+        if (r && r.items) r.items.forEach(i => { i.url_full = `http://100.108.133.82:3466${i.url}`; });
+        return J(r);
+      } catch (e) { return T(`列媒体失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_delete', '【媒体·删除】删掉一条媒体记录；purge_file=true 时若没有别的条目引用同一文件，连磁盘文件一起删。删前请确认 id。',
+    {
+      id: z.string().min(6),
+      purge_file: z.boolean().default(false).describe('连磁盘文件一起删（同一文件无其他引用时）')
+    },
+    async (p) => {
+      try {
+        const a = ['media_delete', '--id', p.id];
+        if (p.purge_file) a.push('--purge-file');
+        return J(parseCore(await runCore(a)));
+      } catch (e) { return T(`删除媒体失败: ${e.message}`, true); }
+    });
 
   s.tool('mh_pr_write', '【提示词库·写入】把一条提示词索引卡写进独立的 prompt 库（layer=p，与记忆分池，不进 mh_search）。存的是「用途+适用模型(kind)+git正文路径+规则指纹+实测评分/seed」这类索引，不塞正文全文（正文在 git prompt-lib，防多真源漂移）。写前同样要先 mh_pr_search 查重、按提示领 mh_skill 票。' + PR_KINDS,
     {
@@ -462,6 +581,73 @@ function createOpenmemServer() {
       } catch (e) { return T(`技能入库失败: ${e.message}`, true); }
     });
 
+  // ── 工作内容隔离区（mh_w_*，layer='w'，2026-11-20 老大工单）────────
+  // 🔴 工地/光伏技术业务专用池。layer='w' 在 mem_core 里写死，本层不接受 layer 参数；
+  //    mh_search 的 layer 枚举仍是 k/m，所以这一池天然不出现在默认检索里（隔离核心）。
+  const W_CATS = "category=二级分类（technical 施工工艺 / acceptance 验收标准 / material 物料规格 / drawing 图纸索引）；新增分类需同时改 mem_core.py 的 WORK_CATS、本描述与 RULES.md「工作内容隔离区」一节";
+
+  s.tool('mh_w_write', '【工作区·写入】工地/光伏技术业务专用池（layer=w），与经验记忆(k/m)、提示词库(p)彻底分池。🔴 普通 AI 开发知识别写这里——开发类结论仍用 mh_write。免闸门（不用 mh_skill 领票、不做语义查重），只保留内容精确去重；source 必填=写入方 agent 名。' + W_CATS,
+    {
+      content: z.string().min(1).max(20000).describe('工地/光伏业务内容正文（施工规则、验收口径、物料规格、图纸索引）'),
+      source: z.string().min(1).max(100).describe('写入方 agent 名，如 workbuddy / reasonix'),
+      category: z.string().max(40).default('technical').describe(W_CATS),
+      tags: z.array(z.string()).default([]).describe('标签列表'),
+      confidence: z.number().min(0).max(1).default(0.6),
+      pinned: z.boolean().default(false).describe('关键事实钉住，免疫自动归档')
+    },
+    async (p) => {
+      try {
+        const a = ['work_write', '--content', p.content, '--source', p.source,
+          '--category', p.category, '--tags', (p.tags || []).join(','),
+          '--confidence', String(p.confidence)];
+        if (p.pinned) a.push('--pinned');
+        return J(parseCore(await runCore(a)));
+      } catch (e) { return T(`工作区写入失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_w_search', '【工作区·检索】只在工地/光伏工作池（layer=w）里搜，绝不混入经验记忆与提示词。🔴 碰工地/光伏/图集/立柱/钢管/验收类问题先来这里，用 mh_search 搜不到这些内容。',
+    {
+      query: z.string().min(1).max(2000).describe('要找什么工地/光伏内容'),
+      category: z.string().max(40).optional().describe('限定二级分类：technical / acceptance / material / drawing'),
+      tags: z.array(z.string()).default([]),
+      top_k: z.number().min(1).max(50).default(10),
+      max_chars: z.number().min(0).max(20000).default(0).describe('每条正文最多返回多少字，默认 0=不截断'),
+      requester: z.string().max(100).optional()
+    },
+    async (p) => {
+      try {
+        const a = ['work_search', '--query', p.query, '--top_k', String(p.top_k),
+          '--tags', (p.tags || []).join(','), '--requester', String(p.requester || 'mcp-client')];
+        if (p.category) a.push('--category', p.category);
+        const res = parseCore(await runCore(a));
+        const mc = Number(p.max_chars === undefined ? 0 : p.max_chars) || 0;
+        const rows = (res && (res.results || res.entries)) || [];
+        if (mc > 0) {
+          for (const r0 of rows) {
+            const c = String((r0 && r0.content) || '');
+            if (c.length > mc) {
+              r0.content = c.slice(0, mc) + `…（已截 ${c.length} 字 → 前 ${mc} 字，全文用 mh_get(id=${r0.id})）`;
+              r0.truncated = true;
+            }
+          }
+        }
+        return J(res);
+      } catch (e) { return T(`工作区检索失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_w_list', '【工作区·目录】列出工地/光伏工作池（layer=w）的二级分类与条目预览，按分类翻目录用。不传 category 返回全部分类统计 + 最近条目。',
+    {
+      category: z.string().max(40).optional().describe('只看某个二级分类：technical / acceptance / material / drawing'),
+      top_k: z.number().min(1).max(200).default(50).describe('最多列多少条')
+    },
+    async (p) => {
+      try {
+        const a = ['work_list', '--top_k', String(p.top_k)];
+        if (p.category) a.push('--category', p.category);
+        return J(parseCore(await runCore(a)));
+      } catch (e) { return T(`工作区目录读取失败: ${e.message}`, true); }
+    });
+
   s.tool('mh_pr_random', '【wildcards·随机抽取】从本地 wildcards 素材库（SFW 人像/自拍整段提示词，5500+ 条）随机抽**一条完整提示词**，直接可当生图 prompt 用。🔴 任何生图/画图任务第一步必须先来这里取词（定向场景用 mh_pr_search 传 kind="img_char_sfw"，无特定要求就本工具抽签），拿到整段再按需加工，禁止从零手编 prompt。与经验记忆/提示词配方库三方隔离（不进库、不进任何检索）。',
     {
       file: z.string().max(100).optional().describe('词库文件名（_local/wildcards/ 下，如 img_char_sfw_portrait），不给则随机选一个')
@@ -535,6 +721,132 @@ function startToolRefresher() {
   console.error('[openmem] 预设工具保鲜线程已启动（每 30 分钟检查过期）');
 }
 
+// ══ 媒体库内置路由（2026-11-30）═══════════════════════════
+  // 与 /mcp 同端口、同进程：不需要新服务、不新开端口。
+  //   GET  /media/<id>            → 直出原文件（支持 Range，视频可拖进度）
+  //   GET  /media/<id>/meta       → 元数据 JSON
+  //   GET  /media/                → 目录列表（?kind=image｜video&limit=）
+  //   GET  /media/search?q=&kind= → 语义检索
+  //   POST /media/upload          → 收文件：?title=&caption=&tags=&source=&own
+  //                                 文件名走 ?name= 或 X-Filename 头；body 是原始字节
+  //   DELETE /media/<id>          → 删条目（?purge=1 连文件删）
+  async function handleMedia(req, res, urlObj) {
+    const parts = urlObj.pathname.split('/').filter(Boolean); // ['media', ...]
+    const sub = parts[1] || '';
+    const MEDIA_ROOT = process.env.OPENMEM_MEDIA_DIR || join(__dirname, 'media_store');
+
+    const json = (obj, code = 200) => {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(obj, null, 2));
+    };
+
+    // 直接读库拿元数据 + 落盘路径（用 Python 内核，保持单一口径）
+    const coreGet = async (id) => parseCore(await runCore(['media_get', '--id', String(id)]));
+
+    if (req.method === 'GET' && sub === '' ) {
+      const kind = urlObj.searchParams.get('kind') || '';
+      const limit = urlObj.searchParams.get('limit') || '50';
+      const a = ['media_list', '--limit', limit];
+      if (kind) a.push('--kind', kind);
+      return json(parseCore(await runCore(a)));
+    }
+
+    if (req.method === 'GET' && sub === 'search') {
+      const a = ['media_search',
+        '--query', urlObj.searchParams.get('q') || '',
+        '--top_k', urlObj.searchParams.get('top_k') || '10'];
+      const kind = urlObj.searchParams.get('kind'); if (kind) a.push('--kind', kind);
+      const tags = urlObj.searchParams.get('tags'); if (tags) a.push('--tags', tags);
+      return json(parseCore(await runCore(a)));
+    }
+
+    if (req.method === 'DELETE' && sub) {
+      const a = ['media_delete', '--id', sub];
+      if (urlObj.searchParams.get('purge') === '1') a.push('--purge-file');
+      return json(parseCore(await runCore(a)));
+    }
+
+    if (req.method === 'POST' && sub === 'upload') {
+      // 原始字节直接进 body（不引 multipart 依赖）；上限由内核 OPENMEM_MEDIA_MAX_BYTES 把关
+      const chunks = [];
+      let total = 0;
+      for await (const c of req) { total += c.length; chunks.push(c); }
+      const buf = Buffer.concat(chunks);
+      if (!buf.length) return json({ ok: false, error: '空 body' }, 400);
+
+      const tmpDir = join(__dirname, '_local', 'media_tmp');
+      if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });
+      const rawName = (urlObj.searchParams.get('name') || req.headers['x-filename'] || 'upload.bin').toString();
+      const safeName = rawName.replace(/[\\/:*?"<>|]/g, '_').slice(-120) || 'upload.bin';
+      const tmp = join(tmpDir, `${randomUUID()}_${safeName}`);
+      writeFileSync(tmp, buf);
+
+      try {
+        const a = ['media_put', '--file', tmp,
+          '--source', urlObj.searchParams.get('source') || 'http-upload',
+          '--title', urlObj.searchParams.get('title') || safeName,
+          '--tags', urlObj.searchParams.get('tags') || ''];
+        const cap = urlObj.searchParams.get('caption'); if (cap) a.push('--caption', cap);
+        const own = urlObj.searchParams.get('owner'); if (own) a.push('--owner', own);
+        const ent = urlObj.searchParams.get('entry_id'); if (ent) a.push('--entry-id', ent);
+        if (urlObj.searchParams.get('force') === '1') a.push('--force');
+        const r = parseCore(await runCore(a));
+        if (r && r.asset) r.asset.url_full = `http://${req.headers.host || '127.0.0.1:3466'}${r.asset.url}`;
+        return json(r, r.ok ? 200 : 400);
+      } finally {
+        try { unlinkSync(tmp); } catch {}
+      }
+    }
+
+    // /media/<id> 与 /media/<id>/meta
+    if (req.method === 'GET' && sub) {
+      const wantMeta = urlObj.pathname.endsWith('/meta');
+      let r;
+      try { r = await coreGet(sub); } catch (e) { return json({ ok: false, error: e.message }, 500); }
+      if (!r.ok) return json(r, 404);
+      const asset = r.asset;
+      if (wantMeta) return json({ ok: true, asset, abs_path: r.abs_path });
+
+      const filePath = r.abs_path;
+      if (!filePath || !existsSync(filePath)) return json({ ok: false, error: '文件已不在磁盘上' }, 410);
+
+      const stat = statSync(filePath);
+      const size = stat.size;
+      const range = req.headers.range;
+      const baseHeaders = {
+        'Content-Type': asset.mime || 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(asset.title || 'file')}`,
+      };
+
+      if (range) {
+        const m = /bytes=(\d*)-(\d*)/.exec(range);
+        if (m) {
+          let start = m[1] ? parseInt(m[1], 10) : 0;
+          let end = m[2] ? parseInt(m[2], 10) : size - 1;
+          if (isNaN(start) || start < 0) start = 0;
+          if (isNaN(end) || end >= size) end = size - 1;
+          if (start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+            return res.end();
+          }
+          res.writeHead(206, {
+            ...baseHeaders,
+            'Content-Range': `bytes ${start}-${end}/${size}`,
+            'Content-Length': String(end - start + 1),
+          });
+          return createReadStream(filePath, { start, end }).pipe(res);
+        }
+      }
+
+      res.writeHead(200, { ...baseHeaders, 'Content-Length': String(size) });
+      return createReadStream(filePath).pipe(res);
+    }
+
+    return json({ ok: false, error: 'unknown media endpoint' }, 404);
+  }
+
 async function main() {
   startToolRefresher();
   startReminderPush();
@@ -560,9 +872,19 @@ async function main() {
       res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS, DELETE');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, MCP-Protocol-Version');
       if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+      // 内置媒体库：/media/* 与 /mcp 同端口同进程（2026-11-30）
+      if (req.url === '/media' || req.url.startsWith('/media/') || req.url.startsWith('/media?')) {
+        const u = new URL(req.url, 'http://localhost');
+        try { await handleMedia(req, res, u); }
+        catch (e) {
+          console.error('[media] 处理失败', e);
+          try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: e.message })); } catch {}
+        }
+        return;
+      }
       if (req.url !== '/mcp' && !req.url.startsWith('/mcp/')) {
         res.writeHead(404, { 'Content-Type': 'text/plain' });
-        res.end('Not Found. Use POST /mcp'); return;
+        res.end('Not Found. Use POST /mcp or /media/*'); return;
       }
 
       const sid = req.headers['mcp-session-id'];

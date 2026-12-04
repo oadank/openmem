@@ -43,6 +43,18 @@
 - 架构：名片 `uskill_idx`（技能名 / 何时用 / **正文真源绝对路径**）+ 详情 `uskill_doc`（≤1200 字摘要），**正文永远只在文件里**，openmem 只做索引 + 路径。判据一句话：「这内容改了之后，会不会出现库里旧 / 文件新两个版本？」会 → 不入库，只写路径。
 - 设计取舍与理由全文：`mh_get("9503b404")`。
 
+## 工作内容隔离区（layer='w'）
+
+工地/光伏技术业务专用（图集、阳光房立柱拼接、钢管裁切、验收标准、物料规格）。**与经验记忆(k/m)、提示词库(p)彻底分池。**
+
+- 写：`mh_w_write(content, source, category=…)` —— 免闸门（不用领票、不做语义查重），只保留内容精确去重
+- 搜：`mh_w_search(query, category=…)`
+- 目录：`mh_w_list(category=…)`
+- 🔴 **碰工地/光伏类问题先 `mh_w_search`，不要用 `mh_search`** —— 默认池按设计就搜不到这一层
+- 🔴 **工地内容不要写进 `mh_write`** —— 会污染 AI 开发知识池；已有条目要改归属用 `mh_update(id=…, layer='w')`
+
+二级分类：`technical` 施工工艺 / `acceptance` 验收标准 / `material` 物料规格 / `drawing` 图纸索引。加分类要同时改 `mem_core.py` 的 `WORK_CATS`、`server.js` 的工具描述与本节。
+
 ## 代码
 ```
 [文件] C:\D\opt\agents-to-feishu\src\config\render.ts:530

@@ -999,8 +999,10 @@ def _filters(a):
         sql += " AND NOT " + LEDGER_EXCLUDE
     # 🔴 提示词库（layer='p'）与经验记忆彻底分池：默认检索一律排除 p 层，
     #    只有 mh_pr_* 专用工具显式传 layer='p' 才进得来（照 LEDGER_EXCLUDE 的隔离范式）。
-    if getattr(a, "layer", None) != "p":
-        sql += " AND layer <> 'p'"
+    # 🔴 隔离（2026-11-20 老大工单）：提示词库(p)与工作内容隔离区(w)都与经验记忆分池。
+    #    默认检索只走 k/m，两个池都必须排除；显式传 layer='p'/'w' 的专用工具才放行。
+    if getattr(a, "layer", None) not in ("p", "w"):
+        sql += " AND layer <> 'p' AND layer <> 'w'"
     return sql, params
 
 
@@ -1203,7 +1205,9 @@ def cmd_search(a):
                            "created_at": r[7].isoformat(), "score": round(float(sc), 5),
                            "zh_hit": zh_hit})
     # —— 别名直通：显式点名工具名（XDN / 8090 / K2 …）→ 对应技能置顶，见 SKILL_ALIAS 注释 ——
-    alias_used = _alias_promote(scored, a.query, cur)
+    #    🔴 no_alias=True 时整路跳过：工作池检索必须它关掉，否则 uskill_idx 名片（layer='k'）
+    #    会被硬插进结果里，把经验记忆漏进工作池（2026-11-20 工单⑤双向隔离实测抓到）。
+    alias_used = "" if getattr(a, "no_alias", False) else _alias_promote(scored, a.query, cur)
     # —— 检索留痕（2026-09-15）：只记查询与命中 id，供治理用；失败绝不影响检索 ----------
     try:
         conn2 = connect(); cur2 = conn2.cursor()
@@ -1228,6 +1232,88 @@ def cmd_search(a):
     cur.close(); conn.close()
     out({"ok": True, "results": scored, "pool": pool, "alias": alias_used,
          "elapsed_ms": int((time.time() - t0) * 1000)})
+
+# ── 工作内容隔离区（layer='w'，2026-11-20 老大工单）─────────────────
+# 工地/光伏技术业务专用池，与经验记忆(k/m)、提示词库(p)彻底分池。
+# 🔴 layer 写死 'w'，不接调用参数（照提示词库 layer='p' 的隔离范式）。
+# 🔴 不走 mh_write 的三道闸门（票制/查重/重复）：这里记录的是工地事实，不是记笔记；
+#    仅保留 content_hash 精确去重（靠 memory_entries (source, content_hash) 唯一索引）。
+
+WORK_CATS = ("technical", "acceptance", "material", "drawing")
+
+
+def cmd_work_write(a):
+    a.layer = "w"
+    if not (getattr(a, "content", "") or "").strip():
+        out({"ok": False, "error": "content 必填"}); return
+    if not (getattr(a, "source", "") or "").strip():
+        out({"ok": False, "error": "source 必填（写入方 agent 名）"}); return
+    if not (getattr(a, "category", "") or "").strip():
+        a.category = "technical"
+    a.content, _cred_hits = sanitize_credentials(a.content)
+    emb_vec = emb([a.content])[0]
+    conn = connect(); cur = conn.cursor()
+    cur.execute("""INSERT INTO memory_entries (layer, category, source, content, embedding,
+                   embedding_v, tags, confidence, pinned, content_hash)
+                   VALUES ('w', %s, %s, %s, %s, %s::vector, %s, %s, %s, %s)
+                   ON CONFLICT (source, content_hash) DO UPDATE
+                     SET content=EXCLUDED.content, embedding=EXCLUDED.embedding,
+                         embedding_v=EXCLUDED.embedding_v, tags=EXCLUDED.tags,
+                         category=EXCLUDED.category, updated_at=now(), last_verified_at=now()
+                   RETURNING id, (xmax = 0) AS inserted, layer
+                """, (a.category, a.source, clean_nul(a.content), to_pg_array(emb_vec),
+                      vec_literal(emb_vec), a.tags, a.confidence, a.pinned,
+                      content_hash(a.content)))
+    row = cur.fetchone()
+    conn.commit(); cur.close(); conn.close()
+    res = {"ok": True, "id": str(row[0]), "inserted": bool(row[1]), "layer": "w",
+           "pool": "work(工地/光伏)", "category": a.category, "cred_masked": _cred_hits}
+    if str(row[2]) != "w":
+        res["warn"] = ("同 source+content_hash 已有一条属于 layer=%s；本次只更新了内容，"
+                       "没有改它的 layer（避免把普通记忆误迁进工作池）。如确要迁移请用 "
+                       "mh_update(id=..., layer='w')。" % row[2])
+    out(res)
+
+
+def cmd_work_search(a):
+    """只在 layer='w' 工作池里检索，绝不混入经验记忆。复用通用混合检索。
+
+    🔴 必须关掉技能别名直通（no_alias）：`_alias_promote` 会把 uskill_idx 名片
+    （layer='k'）硬插进结果第一位，等于把经验记忆漏进工作池 —— 实测「8090 XDN」
+    就把 comfyui-ops 名片塞进来了。隔离是双向的，这一路必须断。
+    """
+    a.layer = "w"
+    a.no_alias = True
+    cmd_search(a)
+
+
+def cmd_work_list(a):
+    """工作池目录：按二级分类（category）浏览 layer='w' 的条目。"""
+    cat = (getattr(a, "category", "") or "").strip() or None
+    limit = int(getattr(a, "top_k", 50) or 50)
+    conn = connect(); cur = conn.cursor()
+    cur.execute("""SELECT category, count(*) FROM memory_entries
+                   WHERE layer='w' AND superseded_by IS NULL
+                   GROUP BY category ORDER BY count(*) DESC, category""")
+    cats = [{"category": r[0], "count": r[1]} for r in cur.fetchall()]
+    total = sum(c["count"] for c in cats)
+    where = "layer='w' AND superseded_by IS NULL"
+    params = []
+    if cat:
+        where += " AND category=%s"; params.append(cat)
+    params.append(limit)
+    cur.execute("""SELECT id, category, source, content, tags, created_at
+                   FROM memory_entries WHERE """ + where + """
+                   ORDER BY created_at DESC LIMIT %s""", tuple(params))
+    items = []
+    for r in cur.fetchall():
+        items.append({"id": str(r[0]), "category": r[1], "source": r[2],
+                      "preview": (r[3] or "")[:160], "tags": r[4],
+                      "created_at": r[5].isoformat()})
+    cur.close(); conn.close()
+    out({"ok": True, "pool": "work(工地/光伏)", "total": total, "categories": cats,
+         "filter_category": cat, "count": len(items), "items": items})
+
 
 def cmd_service(a):
     """查 nssm 服务台账（agent-matrix/services）。
@@ -1268,6 +1354,8 @@ def cmd_service(a):
 # 任何接入 openmem 的 agent 都能：mh_reminder_set 记 → mh_tool("到期提醒") 查 → mh_reminder_done 关。
 REMINDER_REPEATS = ('once', 'weekly', 'monthly', 'yearly')
 REMINDER_REPEAT_CN = {'once': '一次性', 'weekly': '每周', 'monthly': '每月', 'yearly': '每年'}
+# 注入/成品答案最多展开几条（2026-12-03 老大要求：提醒条数不能决定 token 开销）
+DIGEST_MAX_ITEMS = 5
 # mh_tool 的别名：agent 说「到期提醒」/「提醒」都能落到同一个代码直出答案
 REMINDER_TOOL_NAMES = {"到期提醒", "到期提醒清单", "提醒"}
 _WEEKDAY_CN = ('周一', '周二', '周三', '周四', '周五', '周六', '周日')
@@ -1413,6 +1501,109 @@ def cmd_reminder_done(a):
     out(res)
 
 
+def _rem_resolve(cur, raw):
+    """提醒 id 解析（2026-12-03 抽出）：完整 uuid 直过；≥6 位十六进制短前缀唯一命中自动补全。
+    返回 (uuid, None) 或 (None, 错误说明)。与 cmd_reminder_done 的入口口径一致。"""
+    raw = (raw or '').strip().lower()
+    if not raw:
+        return None, "id 必填"
+    if _UUID_RE.match(raw):
+        cur.execute("SELECT id::text FROM reminders WHERE id=%s::uuid", (raw,))
+    elif re.match(r'^[0-9a-f]{6,32}$', raw):
+        cur.execute("SELECT id::text FROM reminders WHERE id::text LIKE %s LIMIT 2", (raw + '%',))
+    else:
+        return None, "id 格式不对：完整 36 位 uuid 或 ≥6 位十六进制前缀"
+    ids = [r[0] for r in cur.fetchall()]
+    if not ids:
+        return None, "提醒不存在: %s" % raw
+    if len(ids) > 1:
+        return None, "短 id 有歧义，请加长前缀或用完整 uuid。候选: %s" % ids
+    return ids[0], None
+
+
+def cmd_reminder_update(a):
+    """原地修改一条提醒（2026-12-03 加，供网页控制台用）：只改传了的字段，未传保持不动。
+
+    可改：title / detail / due_date / repeat / advance_days / status。
+    status 只允许 active|cancelled（关闭用 reminder_done，它会按 repeat 自动排下一期）。
+    detail 传空字符串表示清空，repeat 传空字符串表示改成一次性。
+    """
+    conn = connect(); cur = conn.cursor()
+    rid, err = _rem_resolve(cur, getattr(a, "id", ""))
+    if err:
+        cur.close(); conn.close(); out({"ok": False, "error": err}); return
+    sets, params = [], []
+    title = getattr(a, "title", None)
+    if title is not None:
+        title = (title or '').strip()
+        if not title:
+            cur.close(); conn.close(); out({"ok": False, "error": "title 不能为空"}); return
+        sets.append("title=%s"); params.append(clean_nul(title[:300]))
+    detail = getattr(a, "detail", None)
+    if detail is not None:
+        detail = (detail or '').strip()
+        sets.append("detail=%s"); params.append(clean_nul(detail[:4000]) or None)
+    due_raw = getattr(a, "due_date", None)
+    if due_raw is not None:
+        due = _parse_iso_date(due_raw)
+        if not due:
+            cur.close(); conn.close()
+            out({"ok": False, "error": "due_date 必须是 YYYY-MM-DD，收到: %r" % due_raw}); return
+        sets.append("due_date=%s"); params.append(due)
+    rep = getattr(a, "repeat", None)
+    if rep is not None:
+        rep = (rep or '').strip().lower() or None
+        if rep and rep not in REMINDER_REPEATS:
+            cur.close(); conn.close()
+            out({"ok": False, "error": "repeat 只能是 %s" % '/'.join(REMINDER_REPEATS)}); return
+        sets.append("repeat=%s"); params.append(rep)
+    adv = getattr(a, "advance_days", None)
+    if adv is not None:
+        adv = int(adv or 0)
+        if adv < 0 or adv > 365:
+            cur.close(); conn.close(); out({"ok": False, "error": "advance_days 只能是 0~365"}); return
+        sets.append("advance_days=%s"); params.append(adv)
+    st = getattr(a, "status", None)
+    if st is not None:
+        st = (st or '').strip().lower()
+        if st not in ('active', 'cancelled'):
+            cur.close(); conn.close()
+            out({"ok": False, "error": "status 只能改 active|cancelled；要做完请用 reminder_done"}); return
+        sets.append("status=%s"); params.append(st)
+        if st == 'active':
+            sets.append("done_at=NULL")
+    if not sets:
+        cur.close(); conn.close(); out({"ok": False, "error": "没有要改的字段"}); return
+    params.append(rid)
+    cur.execute("UPDATE reminders SET " + ", ".join(sets) +
+                " WHERE id=%s::uuid RETURNING " + _REM_COLS, params)
+    r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
+    d = _rem_dict(r)
+    d["days_left"] = (datetime.strptime(d["due_date"][:10], '%Y-%m-%d').date()
+                      - datetime.now().date()).days
+    out({"ok": True, "id": d["id"], "reminder": d, "note": "已更新"})
+
+
+def cmd_reminder_delete(a):
+    """物理删除一条提醒（2026-12-03 加）。
+
+    ⚠️ 真 DELETE，不可逆。会先解开子条的 parent_id（防悬链）、清掉 reminder_notices 的通知台账，
+    再删本体。想留痕别用这个——用 --status cancelled 取消，可随时恢复。
+    """
+    conn = connect(); cur = conn.cursor()
+    rid, err = _rem_resolve(cur, getattr(a, "id", ""))
+    if err:
+        cur.close(); conn.close(); out({"ok": False, "error": err}); return
+    cur.execute("SELECT " + _REM_COLS + " FROM reminders WHERE id=%s::uuid", (rid,))
+    gone = _rem_dict(cur.fetchone())
+    cur.execute("UPDATE reminders SET parent_id=NULL WHERE parent_id=%s::uuid", (rid,))
+    cur.execute("DELETE FROM reminder_notices WHERE reminder_id=%s::uuid", (rid,))
+    cur.execute("DELETE FROM reminders WHERE id=%s::uuid", (rid,))
+    n = cur.rowcount
+    conn.commit(); cur.close(); conn.close()
+    out({"ok": n > 0, "deleted": gone, "note": "已物理删除（不可恢复）"})
+
+
 def build_reminder_digest(advance_all=False):
     """「到期提醒」成品答案：已到期 **或** 进入提前提醒窗口的 active 条目。
 
@@ -1433,20 +1624,28 @@ def build_reminder_digest(advance_all=False):
                 "提示：任何对话开场 mh_tool(\"到期提醒\") 即可自查；"
                 "新提醒用 mh_reminder_set(title, due_date, created_by)。", 0, [])
     items, lines = [], []
+    dropped = 0
     for i, r in enumerate(rows, 1):
         d = _rem_dict(r)
         left = (r[3] - today).days
         d["days_left"] = left
-        items.append(d)
         when = ("逾期 %d 天" % -left) if left < 0 else ("今天到期" if left == 0 else "还有 %d 天" % left)
+        if i > DIGEST_MAX_ITEMS:
+            # 逾期堆积时别把整张表倒进上下文：只展开头 N 条，其余计数（2026-12-03）
+            dropped += 1
+            continue
+        items.append(d)
         rep = ("｜" + REMINDER_REPEAT_CN.get(d["repeat"], d["repeat"])) if d["repeat"] else ""
         lines.append("%d. [%s] %s ｜ %s（%s）%s｜ 建: %s"
                      % (i, d["id"], d["title"], d["due_date"], when, rep, d["created_by"]))
         if d["detail"]:
-            lines.append("   细节：" + d["detail"].replace("\n", " ")[:300])
+            det = d["detail"].replace("\n", " ")
+            lines.append("   细节：" + det[:300] + ("…" if len(det) > 300 else ""))
+    if dropped:
+        lines.append("…另有 %d 条也到点了，未展开（要看全的：mh_reminder_list 或网页控制台「提醒事项」）。" % dropped)
     tail = ('关闭用 mh_reminder_done(id="…")（有 repeat 的会自动排下一期）；'
             '查全部（含未到提醒窗口的）用 mh_reminder_list(status="active")。')
-    return (head + " 共 %d 条\n%s\n%s" % (len(rows), "\n".join(lines), tail), len(rows), items)
+    return (head + " 共 %d 条\n%s\n%s" % (len(rows), "\n".join(lines), tail), len(items), items)
 
 
 def _notices_new(cur, ids, channel, today, agent=None):
@@ -1493,14 +1692,21 @@ def cmd_reminder_scan(a):
     fresh_ids = _notices_new(cur, [d["id"] for d in due], channel, today, agent)
     conn.commit(); cur.close(); conn.close()
     fresh = [d for d in due if d["id"] in fresh_ids]
+    # 返回给客户端的 fresh 也封顶：钩子/客户端直接照着渲染，条数不该由库里的积压决定（2026-12-03）
+    fresh_total = len(fresh)
+    fresh = fresh[:DIGEST_MAX_ITEMS]
     lines = []
-    for d in due:
+    for d in due[:DIGEST_MAX_ITEMS]:
         left = d["days_left"]
         when = ("已逾期 %d 天" % -left) if left < 0 else ("今天到期" if left == 0 else "%d 天后" % left)
         lines.append("· %s —— %s（%s）" % (d["title"], d["due_date"], when))
+    if len(due) > DIGEST_MAX_ITEMS:
+        lines.append("…另有 %d 条也到点了，没展开（看全的：网页控制台「提醒事项」）。"
+                     % (len(due) - DIGEST_MAX_ITEMS))
     text = "【openmem 到期提醒】%s\n%s" % (today.isoformat(), "\n".join(lines))
     res = {"ok": True, "channel": channel, "today": today.isoformat(), "count": len(due),
-           "fresh_count": len(fresh), "fresh": fresh, "due": due, "text": text}
+           "fresh_count": fresh_total, "fresh": fresh, "due": due, "text": text,
+           "max_items": DIGEST_MAX_ITEMS}
     if channel.startswith('feishu') and fresh:
         res["push"] = _push_feishu(text + '\n\n回复「收到」即关闭；要留着的忽略即可。')
     out(res)
@@ -1525,6 +1731,297 @@ def cmd_reminder_digest(a):
     txt, n, items = build_reminder_digest()
     out({"ok": True, "name": "到期提醒", "answer": txt, "cached": False,
          "from_code": True, "count": n, "reminders": items, "chars": len(txt)})
+
+
+# ── 媒体库（图片/视频，2026-11-30 内置）─────────────────────
+# 设计：文件本体落盘 media_store/，元数据进 media_assets 表；
+#       检索复用本机 BGE 向量（与记忆同源），HTTP 由 server.js 的 /media/* 路由直出（同 3466 端口）
+MEDIA_DIR = os.environ.get("OPENMEM_MEDIA_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "media_store")
+MEDIA_MAX_BYTES = int(os.environ.get("OPENMEM_MEDIA_MAX_BYTES", str(2 * 1024 * 1024 * 1024)))
+
+_MEDIA_DOC = [
+    (b"%PDF", "application/pdf", "pdf"),
+    (b"PK\x03\x04", "application/zip", "zip"),
+    (b"\x1f\x8b", "application/gzip", "gz"),
+]
+
+
+def sniff_media(head):
+    """按文件头判类型，返回 (mime, ext)；未知返回 ('application/octet-stream','bin')"""
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+            return "image/heic", "heic"
+        if brand == b"avif":
+            return "image/avif", "avif"
+        if brand == b"qt  ":
+            return "video/quicktime", "mov"
+        return "video/mp4", "mp4"
+    if head[:4] == b"\x1aE\xdf\xa3":
+        return "video/webm", "webm"
+    if head[:4] == b"RIFF" and len(head) >= 12:
+        if head[8:12] == b"WEBP":
+            return "image/webp", "webp"
+        if head[8:12] == b"WAVE":
+            return "audio/wav", "wav"
+        if head[8:12] == b"AVI ":
+            return "video/x-msvideo", "avi"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3"):
+        return "audio/mpeg", "mp3"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", "jpg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", "png"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", "gif"
+    if head[:2] == b"BM":
+        return "image/bmp", "bmp"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image/tiff", "tiff"
+    for magic, mime, ext in _MEDIA_DOC:
+        if head.startswith(magic):
+            return mime, ext
+    return "application/octet-stream", "bin"
+
+
+def _media_relpath(sha, ext):
+    """按 sha 分两级目录，避免单目录爆量：ab/cd/<sha>.<ext>"""
+    return "/".join([sha[:2], sha[2:4], f"{sha}.{ext}"])
+
+
+def _media_abs(rel):
+    return os.path.join(MEDIA_DIR, rel.replace("/", os.sep))
+
+
+def ensure_media_schema():
+    conn = connect(); cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS media_assets (
+          id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          sha256      text UNIQUE NOT NULL,
+          mime        text NOT NULL,
+          ext         text NOT NULL,
+          bytes       bigint NOT NULL,
+          width       integer,
+          height      integer,
+          duration    real,
+          kind        text NOT NULL DEFAULT 'image' CHECK (kind IN ('image','video','audio','doc','other')),
+          title       text NOT NULL,
+          caption     text,
+          tags        text[] DEFAULT '{}',
+          source      text NOT NULL,
+          owner       text,
+          entry_id    uuid,
+          embedding_v vector(512),
+          rel_path    text NOT NULL,
+          created_at  timestamptz DEFAULT now(),
+          hits        bigint DEFAULT 0,
+          last_hit_at timestamptz
+        )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS media_kind_idx ON media_assets(kind)")
+    cur.execute("CREATE INDEX IF NOT EXISTS media_created_idx ON media_assets(created_at)")
+    cur.execute("CREATE INDEX IF NOT EXISTS media_tags_idx ON media_assets USING gin(tags)")
+    cur.execute("CREATE INDEX IF NOT EXISTS media_entry_idx ON media_assets(entry_id)")
+    conn.commit(); cur.close(); conn.close()
+
+
+def _kind_of(mime):
+    if mime.startswith("image/"): return "image"
+    if mime.startswith("video/"): return "video"
+    if mime.startswith("audio/"): return "audio"
+    if mime in ("application/pdf", "application/zip", "application/gzip"): return "doc"
+    return "other"
+
+
+_MEDIA_COLS = ("id, sha256, mime, ext, bytes, width, height, duration, kind, title, caption, "
+               "tags, source, owner, entry_id, rel_path, created_at, hits, last_hit_at")
+
+
+def _media_row(cur, rid):
+    cur.execute(f"SELECT {_MEDIA_COLS} FROM media_assets WHERE id=%s", (rid,))
+    r = cur.fetchone()
+    if not r: return None
+    d = dict(zip([c.strip() for c in _MEDIA_COLS.split(",")], r))
+    d["id"] = str(d["id"])
+    d["entry_id"] = str(d["entry_id"]) if d["entry_id"] else None
+    for k in ("created_at", "last_hit_at"):
+        d[k] = d[k].isoformat() if d[k] else None
+    d["url"] = f"/media/{d['id']}"
+    return d
+
+
+def _resolve_media_id(cur, raw):
+    rid = (raw or "").strip().lower()
+    if _UUID_RE.match(rid):
+        return rid, None
+    if re.match(r"^[0-9a-f]{6,35}$", rid):
+        cur.execute("SELECT id FROM media_assets WHERE id::text LIKE %s", (rid + "%",))
+        rows = cur.fetchall()
+        if len(rows) == 1: return str(rows[0][0]), None
+        if not rows: return None, f"媒体不存在: {raw}"
+        return None, "短 id 有歧义，请补全: " + ", ".join(str(x[0])[:8] for x in rows[:8])
+    return None, f"无效 id: {raw}"
+
+
+def cmd_media_put(a):
+    """把本地文件收进媒体库（server.js 的 /media/upload 也走这里，先落临时文件再调）"""
+    ensure_media_schema()
+    path = a.file
+    if not os.path.isfile(path):
+        out({"ok": False, "error": f"文件不存在: {path}"}); return
+    size = os.path.getsize(path)
+    if size > MEDIA_MAX_BYTES:
+        out({"ok": False, "error": f"超出上限 {MEDIA_MAX_BYTES} 字节"}); return
+    if size == 0:
+        out({"ok": False, "error": "空文件"}); return
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        head = f.read(64)
+        h.update(head)
+        while True:
+            b = f.read(1 << 20)
+            if not b: break
+            h.update(b)
+    sha = h.hexdigest()
+    mime, ext = sniff_media(head)
+    kind = _kind_of(mime)
+    title = (a.title or os.path.basename(path)).strip()
+    tags = [t.strip() for t in (a.tags or "").split(",") if t.strip()]
+
+    conn = connect(); cur = conn.cursor()
+    cur.execute("SELECT id FROM media_assets WHERE sha256=%s", (sha,))
+    dup = cur.fetchone()
+    if dup and not a.force:
+        d = _media_row(cur, dup[0])
+        cur.close(); conn.close()
+        out({"ok": True, "duplicate": True, "asset": d,
+             "note": "同一文件已在库里，未重复存（要强制新增传 force=true）"}); return
+
+    emb_val = None
+    qtext = " ".join([title, a.caption or "", " ".join(tags)]).strip()
+    if qtext:
+        try:
+            emb_val = emb([qtext])[0]
+        except Exception as e:
+            print(f"[media] 向量化失败（仍入库）: {e}", file=sys.stderr)
+
+    rel = _media_relpath(sha, ext)
+    dst = _media_abs(rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.abspath(path) != os.path.abspath(dst):
+        import shutil
+        shutil.copyfile(path, dst)
+
+    entry_id = None
+    if a.entry_id:
+        entry_id, err = resolve_entry_id(cur, a.entry_id)
+        if err:
+            cur.close(); conn.close()
+            out({"ok": False, "error": err}); return
+
+    lit = vec_literal(emb_val) if emb_val else None
+    cur.execute("""INSERT INTO media_assets
+        (sha256,mime,ext,bytes,kind,title,caption,tags,source,owner,entry_id,embedding_v,rel_path)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s)
+        RETURNING id""",
+        (sha, mime, ext, size, kind, title, a.caption, tags, a.source,
+         a.owner, entry_id, lit, rel))
+    new_id = cur.fetchone()[0]
+    conn.commit()
+    d = _media_row(cur, new_id)
+    cur.close(); conn.close()
+    out({"ok": True, "duplicate": False, "asset": d})
+
+
+def cmd_media_get(a):
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    rid, err = _resolve_media_id(cur, a.id)
+    if err:
+        cur.close(); conn.close(); out({"ok": False, "error": err}); return
+    if a.count_hit:
+        cur.execute("UPDATE media_assets SET hits=hits+1, last_hit_at=now() WHERE id=%s", (rid,))
+        conn.commit()
+    d = _media_row(cur, rid)
+    cur.close(); conn.close()
+    out({"ok": True, "asset": d, "abs_path": _media_abs(d["rel_path"]), "media_dir": MEDIA_DIR})
+
+
+def cmd_media_search(a):
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    where, params = [], []
+    if a.kind:
+        where.append("kind=%s"); params.append(a.kind)
+    if a.source:
+        where.append("source=%s"); params.append(a.source)
+    tag_list = [t.strip() for t in (a.tags or "").split(",") if t.strip()]
+    if tag_list:
+        where.append("tags && %s::text[]"); params.append(tag_list)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+
+    scored = []
+    if a.query:
+        try:
+            qv = vec_literal(emb([a.query])[0])
+            cur.execute(f"""SELECT id, 1 - (embedding_v <=> %s::vector) AS score
+                            FROM media_assets{wsql + (' AND ' if wsql else ' WHERE ')}embedding_v IS NOT NULL
+                            ORDER BY embedding_v <=> %s::vector LIMIT %s""",
+                        [qv] + params + [qv, a.top_k])
+            scored = [(str(r[0]), float(r[1])) for r in cur.fetchall()]
+        except Exception as e:
+            print(f"[media] 向量检索失败，降级关键词: {e}", file=sys.stderr)
+    if not scored:
+        kw = f"%{a.query}%" if a.query else "%"
+        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR caption ILIKE %s)"
+        cur.execute(f"SELECT id FROM media_assets{cond} ORDER BY created_at DESC LIMIT %s",
+                    params + [kw, kw, a.top_k])
+        scored = [(str(r[0]), 0.0) for r in cur.fetchall()]
+    items = []
+    for rid, sc in scored:
+        d = _media_row(cur, rid)
+        if d:
+            d["score"] = round(sc, 4)
+            items.append(d)
+    cur.close(); conn.close()
+    out({"ok": True, "count": len(items), "items": items})
+
+
+def cmd_media_list(a):
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    where, params = [], []
+    if a.kind:
+        where.append("kind=%s"); params.append(a.kind)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    cur.execute(f"SELECT id FROM media_assets{wsql} ORDER BY created_at DESC LIMIT %s",
+                params + [a.limit])
+    ids = [str(r[0]) for r in cur.fetchall()]
+    items = [_media_row(cur, i) for i in ids]
+    cur.close(); conn.close()
+    out({"ok": True, "count": len(items), "media_dir": MEDIA_DIR, "items": items})
+
+
+def cmd_media_delete(a):
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    rid, err = _resolve_media_id(cur, a.id)
+    if err:
+        cur.close(); conn.close(); out({"ok": False, "error": err}); return
+    d = _media_row(cur, rid)
+    cur.execute("DELETE FROM media_assets WHERE id=%s", (rid,))
+    conn.commit()
+    cur.execute("SELECT count(*) FROM media_assets WHERE sha256=%s", (d["sha256"],))
+    still = cur.fetchone()[0]
+    cur.close(); conn.close()
+    removed_file = False
+    if still == 0 and a.purge_file:
+        try:
+            os.remove(_media_abs(d["rel_path"])); removed_file = True
+        except Exception as e:
+            print(f"[media] 删文件失败: {e}", file=sys.stderr)
+    out({"ok": True, "deleted": d["id"], "file_removed": removed_file})
 
 
 def cmd_get(a):
@@ -2302,7 +2799,7 @@ def main():
     u = sub.add_parser("update")
     u.add_argument("--id", required=True, help="要更新的条目 id（uuid）")
     u.add_argument("--content", help="新内容；给了就重算 embedding")
-    u.add_argument("--layer", choices=["k", "m", "p"])
+    u.add_argument("--layer", choices=["k", "m", "p", "w"])
     u.add_argument("--category")
     u.add_argument("--source")
     u.add_argument("--tags", help="逗号分隔；给了就整组替换")
@@ -2319,6 +2816,33 @@ def main():
     s.add_argument("--include_archived", action="store_true")
     s.add_argument("--requester", default="", help="调用方 agent 名（留痕用，可空）")
     s.set_defaults(func=lambda a: cmd_search(_tags(a)))
+
+    # ── 工作内容隔离区（layer='w'，2026-11-20 老大工单）────────────
+    ww = sub.add_parser("work_write", help="工地/光伏工作池写入（layer='w' 写死，免闸门，content_hash 去重）")
+    ww.add_argument("--content", required=True)
+    ww.add_argument("--source", required=True, help="写入方 agent 名")
+    ww.add_argument("--category", default="technical",
+                    help="technical/acceptance/material/drawing（新增先改 server.js 描述 + RULES.md）")
+    ww.add_argument("--tags", default="", help="逗号分隔")
+    ww.add_argument("--confidence", type=float, default=0.6)
+    ww.add_argument("--pinned", action="store_true")
+    ww.set_defaults(func=lambda a: cmd_work_write(_tags(a)))
+
+    ws = sub.add_parser("work_search", help="工地/光伏工作池检索（layer='w' 写死，不混 k/m）")
+    ws.add_argument("--query", required=True)
+    ws.add_argument("--category", default="", help="限定二级分类")
+    ws.add_argument("--source", default="")
+    ws.add_argument("--tags", default="")
+    ws.add_argument("--top_k", type=int, default=10)
+    ws.add_argument("--candidates", type=int, default=4000)
+    ws.add_argument("--max_chars", type=int, default=0, help="0=不截断")
+    ws.add_argument("--requester", default="")
+    ws.set_defaults(func=lambda a: cmd_work_search(_tags(a)))
+
+    wl = sub.add_parser("work_list", help="工作池目录（按二级分类浏览 layer='w'）")
+    wl.add_argument("--category", default="")
+    wl.add_argument("--top_k", type=int, default=50)
+    wl.set_defaults(func=lambda a: cmd_work_list(a))
 
     sv = sub.add_parser("service")
     sv.add_argument("--name", default="", help="服务名关键词；留空列出全部")
@@ -2380,6 +2904,20 @@ def main():
     rsc.add_argument("--dry", action="store_true", help="只算不写、不推")
     rsc.set_defaults(func=cmd_reminder_scan)
 
+    rup = sub.add_parser("reminder_update", help="原地修改提醒（只改传了的字段）：title/detail/due_date/repeat/advance_days/status")
+    rup.add_argument("--id", required=True)
+    rup.add_argument("--title", default=None)
+    rup.add_argument("--detail", default=None)
+    rup.add_argument("--due_date", default=None, help="ISO 日期 YYYY-MM-DD")
+    rup.add_argument("--repeat", default=None, help="once/weekly/monthly/yearly，传空=一次性")
+    rup.add_argument("--advance_days", type=int, default=None)
+    rup.add_argument("--status", default=None, help="active|cancelled")
+    rup.set_defaults(func=cmd_reminder_update)
+
+    rdl = sub.add_parser("reminder_delete", help="🔴 物理删除提醒（不可恢复），连同通知台账与子条引用")
+    rdl.add_argument("--id", required=True)
+    rdl.set_defaults(func=cmd_reminder_delete)
+
     sub.add_parser("reminder_digest", help="打印「到期提醒」成品答案（实时扫库）").set_defaults(func=cmd_reminder_digest)
 
     si = sub.add_parser("skills_index", help="打印技能库总表（实时拼，等同 mh_tool 的「技能库总表」）")
@@ -2411,6 +2949,41 @@ def main():
     dp.add_argument("--restore", action="store_true", help="反悔：清掉 superseded_by")
     dp.add_argument("--hard", action="store_true", help="🔴 硬删（真 DELETE，不可逆）：物理删除该条；会先清空指向它的退休引用防悬链。务必确认 id 正确再传")
     dp.set_defaults(func=cmd_deprecate)
+
+# ── 媒体库（2026-11-30 内置：图片/视频入库、检索、直出）──
+    mp = sub.add_parser("media_put", help="收一个本地文件进媒体库（sha256 去重）")
+    mp.add_argument("--file", required=True)
+    mp.add_argument("--source", default="cli")
+    mp.add_argument("--title")
+    mp.add_argument("--caption")
+    mp.add_argument("--tags", default="")
+    mp.add_argument("--owner")
+    mp.add_argument("--entry-id", dest="entry_id", help="关联到某条记忆的 id（可选）")
+    mp.add_argument("--force", action="store_true")
+    mp.set_defaults(func=cmd_media_put)
+
+    mg = sub.add_parser("media_get", help="按 id 取媒体元数据")
+    mg.add_argument("--id", required=True)
+    mg.add_argument("--count-hit", dest="count_hit", action="store_true")
+    mg.set_defaults(func=cmd_media_get)
+
+    ms = sub.add_parser("media_search", help="媒体语义检索")
+    ms.add_argument("--query", default="")
+    ms.add_argument("--kind")
+    ms.add_argument("--source")
+    ms.add_argument("--tags", default="")
+    ms.add_argument("--top_k", type=int, default=10)
+    ms.set_defaults(func=cmd_media_search)
+
+    ml = sub.add_parser("media_list", help="媒体库目录")
+    ml.add_argument("--kind")
+    ml.add_argument("--limit", type=int, default=50)
+    ml.set_defaults(func=cmd_media_list)
+
+    md = sub.add_parser("media_delete", help="删除媒体条目（--purge-file 连文件一起删）")
+    md.add_argument("--id", required=True)
+    md.add_argument("--purge-file", dest="purge_file", action="store_true")
+    md.set_defaults(func=cmd_media_delete)
 
     sub.add_parser("status").set_defaults(func=cmd_status)
 

@@ -4,7 +4,9 @@
 
 规矩：**本轮没查过 openmem，任何动手类工具一律 deny**。
 - 记：调 openmem 任意 mh_* 工具 → 落一枚章（%TEMP%/mem_searched.<sid>.stamp）
-- 清：UserPromptSubmit（新一轮）→ 删章，逼着重搜
+- 清：🔴 2026-11-25 老大令改——UserPromptSubmit（用户补充消息）**不再删主章**。
+  同一任务连续多轮，查过一次 openmem 全会话放行；用户每发一条新消息
+  不再重置、不再重复拦截（修「同一轮补充消息被重复拦」的 bug）。
 - 放行：只读类（Read/Glob/Grep/ToolSearch/WebSearch/…）不拦，否则连查记忆都进不来
 - 崩了自己也 deny？不。闸门自身异常 → 放行并在 stderr 说明，避免把自己锁死。
   但要留日志 hook_runs.log，出问题能查。
@@ -79,13 +81,13 @@ def main() -> None:
     sid = _sid(payload)
     stamp = _stamp(sid)
 
-    # 新一轮：清章
+    # 新一轮（用户补充消息）：只清「技能库总表」章（防同一轮重复拉 5k 字大表）；
+    # 主章保留 —— 2026-11-25 老大令：同一任务连续多轮不再重复拦截、不用重新查询。
     if event == "UserPromptSubmit" or event == "user_prompt_submit":
-        for f in (stamp, _table_stamp(sid)):
-            try:
-                os.remove(f)
-            except OSError:
-                pass
+        try:
+            os.remove(_table_stamp(sid))
+        except OSError:
+            pass
         sys.exit(0)
 
     tool = str(payload.get("tool_name") or payload.get("tool") or "")

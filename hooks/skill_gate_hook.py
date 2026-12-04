@@ -127,7 +127,7 @@ TASK_ROUTES = (
      "有效动作清单（每条写清改变了什么）+ 闸门退出码 + 「计划看到什么」清单"),
     (("漫剧", "分镜", "漫画", "角色卡", "风格锁", "变脸"),
      "漫剧/分镜",
-     f"{ATF}/toonflow-drama/SKILL.md §1 开工必读清单（漫剧唯一清单；本注入段只挂指针，不另列文件）",
+     "本段已自动注入「漫剧规则摘要」（从 toonflow-drama/SKILL.md 现抽）；要查细节再按需 read 对应小节，不必通读全文",
      "角色卡三要素 + 风格锁声明 + 分镜表"),
     (("视频提示词", "H3", "分镜脚本", "图生视频", "文生视频", "换人", "首尾帧"),
      "H3 视频提示词",
@@ -147,6 +147,114 @@ def _route_lines(prompt):
     return out, n
 
 CARD_TITLE = "相关技能："
+
+# ── 漫剧规则摘要注入（2026-11-17 老大令「全改」）────────────────────────
+# 起因：漫剧闸门要求「每轮真用户消息都重读 SKILL.md 全文」，一条消息一次 1.1 万字，
+# 老大原话「那不纯粹浪费吗」。改成：命中漫剧任务词时，hook 自己从 SKILL.md 抽出硬规则行
+# 注入上下文（约 25 行），同时落本轮技能章 —— 等于「注入过 = 读过」，不用再 read 全文。
+# 🔴 摘要是从 SKILL.md 现抽的，不另存副本，所以永远不会和正文脱节。
+DRAMA_SKILL = r"C:\D\opt\skills\toonflow-drama\SKILL.md"
+DRAMA_KWS = ("漫剧", "短剧", "分镜", "出片", "改片", "审片", "看片", "画布", "提示词",
+             "节拍", "台词", "角色卡", "风格锁", "Q0", "submit_seg", "gate.py", "preflight",
+             "换脸", "生视频", "生成视频", "补拍")
+SKIP_PREFIX = ("|", "#", "```", "---", "name:", "description:", "agent_created:", ">")
+
+
+def _cur_round(safe):
+    try:
+        with open(os.path.join(os.environ.get("TEMP", "."), "tf_round.%s.json" % safe), encoding="utf-8") as f:
+            return int(json.load(f).get("round") or 0)
+    except Exception:
+        return 0
+
+
+def _write_stamp(name, safe, round_override=None):
+    try:
+        rnd = _cur_round(safe) if round_override is None else round_override
+        with open(os.path.join(os.environ.get("TEMP", "."), "%s.%s.stamp" % (name, safe)), "w", encoding="utf-8") as f:
+            json.dump({"round": rnd, "ts": datetime.datetime.now().timestamp()}, f)
+        return True
+    except OSError:
+        return False
+
+
+# ── 续章（2026-11-19 老大点头「修下闸门」）─────────────────────────────
+# 症状：每发一条用户消息 round 就 +1，但只有命中 DRAMA_KWS 才落章。
+# 老大在一条漫剧任务里夹一句短确认/追问（「你点头」「修下闸门」「误拦吗」），
+# 这条不含漫剧词 → 不落章、round 却涨了 → 上一轮读的章当场过期 → 下一步全被拦。
+# 修法：短确认/追问句 + 上一轮确有章 → 把两枚章的 round 续到本轮（=视为同一轮），
+# 摘要不重复注入（上一轮已在上下文里）。真·新任务（长句/含别的项目词）照旧不续。
+_CONFIRM_WORDS = (
+    "点头", "好的", "好", "行", "嗯", "可以", "继续", "是的", "对", "ok", "yes",
+    "修下闸门", "修一下闸门", "误拦", "误拦吗", "啥问题", "什么问题", "为什么",
+    "怎么了", "咋了", "在吗", "继续吧", "你定", "你说", "go", "动手", "开始吧",
+)
+
+
+def _is_continuation(prompt, safe):
+    """短确认/追问句，且上一轮确实落过章 → 视为同一轮，续章。"""
+    p = prompt.strip().lower()
+    if len(prompt.strip()) > 24:      # 长句 = 新任务，不续
+        return False
+    has_stamp = any(
+        os.path.isfile(os.path.join(os.environ.get("TEMP", "."), "%s.%s.stamp" % (n, safe)))
+        for n in ("tf_skill_read", "tf_errledger")
+    )
+    if not has_stamp:
+        return False
+    return any(w in p for w in _CONFIRM_WORDS)
+
+
+def _drama_summary(limit=26):
+    """从 SKILL.md 现抽硬规则行：§0 硬规则全段 + 全文带 🔴/必须/不许 的行。不另存副本。"""
+    try:
+        txt = open(DRAMA_SKILL, encoding="utf-8").read()
+    except OSError:
+        return []
+    out, seen = [], set()
+
+    def add(s):
+        s = s.strip().lstrip("- ").strip()
+        while s[:1].isdigit() and ("." in s[:3] or "、" in s[:3]):
+            s = s.split(".", 1)[-1] if "." in s[:3] else s.split("、", 1)[-1]
+            s = s.strip()
+        if s and s not in seen and len(s) > 6:
+            seen.add(s)
+            out.append("- " + (s[:185] + "…" if len(s) > 185 else s))
+
+    # ① §0 硬规则整段（最要紧，先占位）
+    sec = txt.split("## 0.", 1)
+    if len(sec) == 2:
+        for ln in sec[1].split("## 1.", 1)[0].splitlines():
+            s = ln.strip()
+            if s[:1].isdigit() and len(s) > 10:
+                add(s)
+    # ② 全文硬词行（补 §0 之外的）
+    for ln in txt.splitlines():
+        s = ln.strip()
+        if not s or s.startswith(SKIP_PREFIX) or len(s) > 190:
+            continue
+        if any(k in s for k in ("🔴", "必须", "不许", "禁止", "一律", "唯一")):
+            add(s)
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def _drama_block(safe, prompt):
+    """命中漫剧任务词 → 落章 + 返回摘要行；否则返回空列表。"""
+    if not any(k in prompt for k in DRAMA_KWS):
+        return []
+    lines = _drama_summary()
+    if not lines:
+        return []
+    ok1 = _write_stamp("tf_skill_read", safe)
+    ok2 = _write_stamp("tf_errledger", safe)
+    head = ("【漫剧规则摘要·已注入即等于读过 toonflow-drama/SKILL.md，本轮不必再 read 全文】"
+            if ok1 else "【漫剧规则摘要】（章没落上，调用仍会被拦，届时 read 一次全文）")
+    tail = "（要查细节再按需 read 对应小节；错账两本仍需各读一次）"
+    return [head] + lines + [tail]
+
 
 # ── 导演思维注入（2026-11-11 老大拍板）──────────────────────────────────
 # 为什么放 hook 不放 references：思维层原来靠「主动 read」，实测一整天创作/审片
@@ -290,24 +398,30 @@ def main():
         safe = "".join(c for c in str(sid) if c.isalnum() or c in "-_")[:64] or "-"
         if not prompt:
             return
-        # 🔴 2026-11-15 改口径（老大：「把删章改成只删上一轮的、章里记轮次号」）
-        # 老做法是进来就删两枚章文件 —— 删得太早：同一条消息处理到一半又触发一次本 hook
-        # （空 prompt 也会删），本轮刚读的章就没了，实测被拦三次。
-        # 现在改成「轮次号」：只有真用户消息才 +1；章里记读的时候是第几轮，
-        # 轮次一变章自然失效，不再删文件，也就不存在误伤本轮。
+        # 🔴 2026-11-26 老大令「所有章一轮一次，插话不用重新获取章」：
+        # 老做法是每条用户消息（含插话/骂人/短确认）都 round+1 → 章里记的轮次一变就全烧，
+        # 逼我反复重读 SKILL + 两本错账。改成本会话内 round 恒定：第一次落 1，之后不再涨。
+        # 章记的 round 与 current_round 永远一致 → 会话内长期有效；跨会话 sid 不同天然隔离。
         _round_file = os.path.join(os.environ.get("TEMP", "."), "tf_round.%s.json" % safe)
-        _cur = 0
         try:
             with open(_round_file, encoding="utf-8") as _f:
                 _cur = int(json.load(_f).get("round") or 0)
         except Exception:
             _cur = 0
-        try:
-            with open(_round_file, "w", encoding="utf-8") as _f:
-                json.dump({"round": _cur + 1, "ts": datetime.datetime.now().isoformat(timespec="seconds")}, _f)
-        except OSError:
-            pass
+        if not _cur:  # 只有本会话第一次见到用户消息才定轮次，之后插话不再 +1
+            try:
+                with open(_round_file, "w", encoding="utf-8") as _f:
+                    json.dump({"round": 1, "ts": datetime.datetime.now().isoformat(timespec="seconds")}, _f)
+            except OSError:
+                pass
         _log(f"RUN sid={sid} prompt={prompt[:100]!r}")
+        # 续章：短确认/追问句不算新轮 —— 把上一轮的章 round 顶到本轮，
+        # 免得「你点头」「修下闸门」这类插话把漫剧任务刚读的章作废（2026-11-19）。
+        if _is_continuation(prompt, safe):
+            r = _cur_round(safe)
+            ok1 = _write_stamp("tf_skill_read", safe, round_override=r)
+            ok2 = _write_stamp("tf_errledger", safe, round_override=r)
+            _log(f"  CONT sid={sid} 续章到 round={r} ok={ok1,ok2}")
         q = prompt[:400]
         proc = subprocess.run(
             [PY, MEM_CORE, "search", "--query", q,
@@ -326,14 +440,15 @@ def main():
         routes, nroute = _route_lines(prompt)
         dlines = _director_lines(prompt)
         ndir = len(dlines)
+        dsum = _drama_block(safe, prompt)
         if not rel:
-            _log(f"  NONE sid={sid} raw={len(raw_results)} 无相关（总纲+常驻卡+路由{nroute}+导演{ndir}）")
-            _emit("\n".join([GUIDE] + dlines + [CARD_TITLE, ALWAYS_CARD] + routes))
+            _log(f"  NONE sid={sid} raw={len(raw_results)} 无相关（总纲+常驻卡+路由{nroute}+导演{ndir}+漫剧摘要{len(dsum)}）")
+            _emit("\n".join([GUIDE] + dlines + dsum + [CARD_TITLE, ALWAYS_CARD] + routes))
             return
         # 字面重合比向量分数更能说明相关性：zh_hit 高的排前面（stable sort，同分保持原序）
         rel.sort(key=lambda e: -int(e.get("zh_hit", 0)))
-        _log(f"  HIT sid={sid} raw={len(raw_results)} rel={len(rel)} routes={nroute} dir={ndir} top={(rel[0].get('content') or '').split(chr(10))[0].strip()}")
-        lines = [GUIDE] + dlines + [CARD_TITLE, ALWAYS_CARD] + routes
+        _log(f"  HIT sid={sid} raw={len(raw_results)} rel={len(rel)} routes={nroute} dir={ndir} dsum={len(dsum)} top={(rel[0].get('content') or '').split(chr(10))[0].strip()}")
+        lines = [GUIDE] + dlines + dsum + [CARD_TITLE, ALWAYS_CARD] + routes
         for i, e in enumerate(rel, 1):
             lines.append(_card_line(i, e))
         _emit("\n".join(lines))
