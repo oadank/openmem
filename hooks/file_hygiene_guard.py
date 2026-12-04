@@ -77,6 +77,9 @@ BOSS_LINE = (
     "答不出「不会骂」就别动手。"
 )
 
+# [2026-12-05 老大令] UI 提醒压到一行：只给用户看，不进模型上下文（零 token）
+UI_LINE = "⚠ 写文件自检：这文件写下去老大会不会骂？会骂的（过程稿/报告/清单/日志/备份/截图/一次性脚本）别写，改 %TEMP% 或 C:/D/opt/_backup/"
+
 JUNK_WORDS = (
     "报告", "审查", "复盘", "自查", "清单", "草稿", "优化稿", "对比", "存档",
     "总结", "交付", "说明", "记录", "台账", "临时", "巡检", "诊断", "核对",
@@ -321,17 +324,20 @@ def _emit(action, target, msg=None):
         sys.stdout.write(json.dumps(out, ensure_ascii=False))
         sys.stderr.write(msg + "\n")
         sys.exit(2)
-    # ack：放行，但同一句话必须进上下文（每次写文件都看得到）
+    # ack：静默放行。
+    # [2026-12-05 老大令] 原先每次放行都把 BOSS_LINE 塞进 additionalContext（进模型上下文），
+    # 每次写文件 ~334 tokens 且留在对话历史里逐轮重发（16 次 Write ≈ 5344 tokens 常驻）。
+    # 现在规则写进 ~/.claude/CLAUDE.md（静态、prompt cache 友好），闸门只保留硬拦能力。
+    # systemMessage 只给 UI 看，不进模型上下文，零 token 成本。
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "allow",
-            "additionalContext": msg,
         },
-        "systemMessage": msg,
+        "systemMessage": UI_LINE,
     }
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
-    sys.stderr.write(msg + "\n")
+    sys.stderr.write(UI_LINE + "\n")
 
 
 SELFTEST = (
