@@ -259,9 +259,8 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 
 | 场景 | 做法 |
 |---|---|
-| 想上 TLS | 设 `OPENMEM_WEB_TLS_CERT` / `OPENMEM_WEB_TLS_KEY` 指向 PEM，有证书即走单栈 https |
+| 想上 TLS | 设 `OPENMEM_WEB_TLS_CERT` / `OPENMEM_WEB_TLS_KEY` 指向 PEM，有证书即走 https |
 | 没配证书 | 自动回落 http，不用改代码 |
-| 自签证书本地调试 | curl 加 `--ssl-no-revoke`（Windows schannel 吊销检查会报错） |
 
 | 页签 | 能力 |
 |---|---|
