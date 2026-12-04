@@ -190,7 +190,7 @@ cp .env.example .env     # 编辑 PG / LLM / embedding；进程启动自动读�
 
 | 场景 | 用哪个 |
 |---|---|
-| 标准问题（老大是什么人 / 端口 / 项目索引） | `mh_tool` |
+| 标准问题（例如「本机服务与端口」「项目索引」这类高频问答） | `mh_tool` |
 | 要原始片段、查历史细节 | `mh_search` |
 | 要综合口吻、像问本人 | `mh_ask` |
 | 生图取词 | `mh_pr_search` / `mh_pr_best` / `mh_pr_random` |
@@ -255,7 +255,13 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 
 ## Web 控制台
 
-默认 `https://127.0.0.1:3467`，**无鉴权**，勿对公网裸奔。2026-10-22 起单栈 https，证书 `C:\D\opt\certs\localhost\`，缺证书自动回落 http；curl 测试加 `--ssl-no-revoke`。
+默认 `http://127.0.0.1:3467`，**无鉴权**，勿对公网裸奔。
+
+| 场景 | 做法 |
+|---|---|
+| 想上 TLS | 设 `OPENMEM_WEB_TLS_CERT` / `OPENMEM_WEB_TLS_KEY` 指向 PEM，有证书即走单栈 https |
+| 没配证书 | 自动回落 http，不用改代码 |
+| 自签证书本地调试 | curl 加 `--ssl-no-revoke`（Windows schannel 吊销检查会报错） |
 
 | 页签 | 能力 |
 |---|---|
