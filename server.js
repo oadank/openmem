@@ -431,7 +431,7 @@ function createOpenmemServer() {
   const PR_KINDS = "kind=提示词类别（按 媒体类型_内容大类_子类 命名，如 img_scene_xianxia / vid_h3 / img_char_sfw）；media_type=img图片/vid视频/mus音乐，content_class=scene场景/char人物/animal动物/object器物；用新类别先与老大确认";
 
 // ── 媒体库（2026-11-30 内置）────────────────────────────
-  s.tool('mh_media_put', '【媒体·入库】把一张图片/一段视频/一个文件收进 openmem 内置媒体库（文件落 media_store/，元数据进 media_assets 表，sha256 自动去重）。path 传服务端本地绝对路径；也可以先在任意机器上传到 POST /media/upload。🔴 图片/视频不要塞进 mh_write 正文（正文只存路径，媒体走这里）。',
+  s.tool('mh_media_put', '【媒体·入库】把一张图片/一段视频/一个文件收进 openmem 内置媒体库（文件落 media_store/，元数据进 media_assets 表，sha256 自动去重）。path 传服务端本地绝对路径；也可以先在任意机器上传到 POST /media/upload。📄 PDF 会自动抽全文 + 解析发票字段（发票号码/开票日期/价税合计/销货单位/购买方），之后能按销售方、金额、发票号直接搜到。🔴 图片/视频/PDF 不要塞进 mh_write 正文（正文只存路径，媒体走这里）。',
     {
       file: z.string().min(1).describe('服务端（LeCoo）本地文件绝对路径，如 C:\\\\Users\\\\oadan\\\\Pictures\\\\a.jpg'),
       source: z.string().max(100).default('mcp').describe('谁放进来的（agent 名）'),
@@ -467,7 +467,7 @@ function createOpenmemServer() {
       } catch (e) { return T(`取媒体失败: ${e.message}`, true); }
     });
 
-  s.tool('mh_media_search', '【媒体·检索】按语义/关键词搜媒体库（图片、视频、音频、文档统一一个池）。中文描述直接搜（如「电动车激活码」「身份证正面」「年会视频」），走本机 BGE 向量。返回每项带 url_full 直链。',
+  s.tool('mh_media_search', '【媒体·检索】按语义/关键词搜媒体库（图片、视频、音频、文档统一一个池）。中文描述直接搜（如「电动车激活码」「身份证正面」「年会视频」「加油站发票 200 元」），走本机 BGE 向量，并对 PDF 正文做字面命中（发票号/金额/公司名直接搜得到）。返回每项带 url_full 直链。',
     {
       query: z.string().default('').describe('找什么；留空=按时间倒序列目录'),
       kind: z.enum(['image', 'video', 'audio', 'doc', 'other']).optional().describe('限定类型'),
@@ -511,6 +511,63 @@ function createOpenmemServer() {
         if (p.purge_file) a.push('--purge-file');
         return J(parseCore(await runCore(a)));
       } catch (e) { return T(`删除媒体失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_import_dir', '【媒体·批量导入】把一个目录下的文件批量收进媒体库（默认只收 PDF），发票按文件夹一次性入库用。每条返回 id/标题/正文长度/金额/日期，重复文件自动跳过。',
+    {
+      dir: z.string().min(1).describe('服务端（LeCoo）本地目录绝对路径，如 C:\\\\Users\\\\oadan\\\\Desktop\\\\发票'),
+      ext: z.string().max(200).default('pdf').describe('要收的扩展名，逗号分隔，默认只收 pdf'),
+      recursive: z.boolean().default(false).describe('是否递归子目录'),
+      source: z.string().max(100).default('import'),
+      tags: z.array(z.string()).default([]),
+      caption: z.string().max(4000).optional(),
+      owner: z.string().max(100).optional(),
+      force: z.boolean().default(false).describe('已存在的同文件重新抽取正文/重建元数据')
+    },
+    async (p) => {
+      try {
+        const a = ['media_import_dir', '--dir', p.dir, '--ext', p.ext, '--source', p.source,
+          '--tags', (p.tags || []).join(',')];
+        if (p.recursive) a.push('--recursive');
+        if (p.caption) a.push('--caption', p.caption);
+        if (p.owner) a.push('--owner', p.owner);
+        if (p.force) a.push('--force');
+        const r = parseCore(await runCore(a, 600000));
+        return J(r);
+      } catch (e) { return T(`批量导入失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_page', '【媒体·PDF 预览】把库里某个 PDF 的第 n 页渲染成 PNG，返回本地路径和直链。看发票长什么样、核对版面时用（只在本地生成，不改原文件）。',
+    {
+      id: z.string().min(6),
+      page: z.number().min(1).default(1).describe('页码，从 1 开始'),
+      dpi: z.number().min(72).max(400).optional().describe('渲染分辨率，默认 150')
+    },
+    async (p) => {
+      try {
+        const a = ['media_page', '--id', p.id, '--page', String(p.page)];
+        if (p.dpi) a.push('--dpi', String(p.dpi));
+        const r = parseCore(await runCore(a, 120000));
+        if (r && r.ok) {
+          r.abs_path = r.abs_path;
+          r.url_full = `http://100.108.133.82:3466${r.url}`;
+        }
+        return J(r);
+      } catch (e) { return T(`PDF 渲染失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_media_reindex', '【媒体·重抽正文】给库里之前没抽到正文的 PDF 补抽全文和发票字段（老的入库数据、或扫描件后来能抽了）。带 id 只处理一条，否则按时间倒序处理 limit 条。',
+    {
+      id: z.string().min(6).optional(),
+      limit: z.number().min(1).max(200).default(50)
+    },
+    async (p) => {
+      try {
+        const a = ['media_reindex', '--limit', String(p.limit)];
+        if (p.id) a.push('--id', p.id);
+        const r = parseCore(await runCore(a, 600000));
+        return J(r);
+      } catch (e) { return T(`重抽正文失败: ${e.message}`, true); }
     });
 
   s.tool('mh_pr_write', '【提示词库·写入】把一条提示词索引卡写进独立的 prompt 库（layer=p，与记忆分池，不进 mh_search）。存的是「用途+适用模型(kind)+git正文路径+规则指纹+实测评分/seed」这类索引，不塞正文全文（正文在 git prompt-lib，防多真源漂移）。写前同样要先 mh_pr_search 查重、按提示领 mh_skill 票。' + PR_KINDS,
@@ -815,6 +872,39 @@ function startToolRefresher() {
       } finally {
         try { unlinkSync(tmp); } catch {}
       }
+    }
+
+    // /media/<id>/page/<n> ：PDF 单页 PNG（发票预览）
+    if (req.method === 'GET' && sub && parts[2] === 'page') {
+      const page = parseInt(parts[3] || '1', 10) || 1;
+      const dpi = urlObj.searchParams.get('dpi');
+      const a = ['media_page', '--id', sub, '--page', String(page)];
+      if (dpi) a.push('--dpi', dpi);
+      let r;
+      try { r = parseCore(await runCore(a, 120000)); } catch (e) { return json({ ok: false, error: e.message }, 500); }
+      if (!r.ok) return json(r, 404);
+      if (!existsSync(r.abs_path)) return json({ ok: false, error: '渲染结果缺失' }, 500);
+      const buf = readFileSync(r.abs_path);
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Content-Length': String(buf.length),
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      });
+      return res.end(buf);
+    }
+
+    // /media/<id>/text ：PDF 抽出的全文
+    if (req.method === 'GET' && sub && parts[2] === 'text') {
+      let r;
+      try { r = parseCore(await runCore(['media_text', '--id', sub], 60000)); }
+      catch (e) { return json({ ok: false, error: e.message }, 500); }
+      if (!r.ok) return json(r, 404);
+      const wantRaw = urlObj.searchParams.get('raw') === '1';
+      if (wantRaw) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(r.text || '');
+      }
+      return json(r);
     }
 
     // /media/<id> 与 /media/<id>/meta

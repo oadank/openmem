@@ -148,7 +148,7 @@ cp .env.example .env     # 编辑 PG / LLM / embedding；进程启动自动读�
 | `mh_reminder_delete` | 物理删除，不可恢复 |
 | `mh_reminder_scan` | 到期扫描，`channel="feishu"` 可直接推飞书 |
 
-### 媒体库（5）
+### 媒体库（8）
 
 | 工具 | 作用 |
 |---|---|
@@ -157,6 +157,9 @@ cp .env.example .env     # 编辑 PG / LLM / embedding；进程启动自动读�
 | `mh_media_search` | 语义 / 关键词搜媒体，支持 `kind` 过滤 |
 | `mh_media_list` | 按时间倒序列目录 |
 | `mh_media_delete` | 删条目，`purge_file` 时连文件删 |
+| `mh_media_import_dir` | 批量导入目录（默认收 PDF），发票一次性入库 |
+| `mh_media_page` | PDF 某页渲染成 PNG，核对版面用 |
+| `mh_media_reindex` | 给老 PDF 补抽全文 / 发票字段 |
 
 ### 提示词库 layer=`p`（5）
 
@@ -221,6 +224,9 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 |---|---|
 | 落盘 | 文件本体进 `media_store/`，按 sha256 前两位分目录 |
 | 元数据 | 进 `media_assets`，含 kind / 尺寸 / 时长 / tags / 向量 |
+| 文档全文 | PDF 自动抽正文进 `text_content`（pymupdf，失败回落 pypdf），建 pg_trgm 模糊索引 |
+| 发票解析 | PDF 是发票时自动抽 发票号码 / 开票日期 / 价税合计 / 不含税 / 税额 / 销售方 / 购买方，标题和标签自动补齐 |
+| 按页预览 | PDF 任意页可渲染成 PNG（默认 150 dpi，缓存复用） |
 | 去重 | sha256 唯一约束，同一文件重复入库不存两份 |
 | 检索 | 复用本机 BGE 向量，与记忆同源，中文描述可直接搜 |
 | 端口 | 与 MCP 同端口 3466，视频支持 Range 拖进度 |
@@ -229,10 +235,16 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 |---|---|
 | `GET /media/<id>` | 原文件直出 |
 | `GET /media/<id>/meta` | 元数据 JSON |
+| `GET /media/<id>/page/<n>` | PDF 第 n 页渲染成 PNG（`?dpi=`） |
+| `GET /media/<id>/text` | PDF 抽出的全文（`?raw=1` 返回纯文本） |
 | `GET /media/?kind=image&limit=` | 目录列表 |
 | `GET /media/search?q=&kind=` | 语义检索 |
 | `POST /media/upload` | 上传（`?title=&caption=&tags=&source=&owner=`） |
 | `DELETE /media/<id>?purge=1` | 删条目，可连文件删 |
+
+发票批量入库：`mh_media_import_dir(dir="C:\\发票目录")`，或
+`python mem_core.py media_import_dir --dir <目录> --recursive`。重复文件按 sha256 自动跳过；
+老数据补抽正文用 `mh_media_reindex`。
 
 > 图片 / 视频**不要塞进 `mh_write` 正文**，正文只存路径，媒体走媒体库。
 
@@ -343,6 +355,8 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 |---|---|---|
 | `OPENMEM_MEDIA_DIR` | `./media_store` | 媒体文件落盘目录 |
 | `OPENMEM_MEDIA_MAX_BYTES` | 2 GB | 单个媒体文件上限 |
+| `OPENMEM_PDF_TEXT_MAX` | 2000000 | 单个 PDF 入库正文最多存多少字 |
+| `OPENMEM_PDF_DPI` | 150 | PDF 按页渲染默认 DPI |
 
 ## 安全
 

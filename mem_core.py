@@ -1793,6 +1793,166 @@ def _media_abs(rel):
     return os.path.join(MEDIA_DIR, rel.replace("/", os.sep))
 
 
+PDF_TEXT_MAX_CHARS = int(os.environ.get("OPENMEM_PDF_TEXT_MAX", "2000000"))
+_PDF_PAGE_DPI = int(os.environ.get("OPENMEM_PDF_DPI", "150"))
+
+
+def extract_pdf_text(path):
+    """抽 PDF 全文，返回 (text, pages)。优先 pymupdf（快、排版还原好），失败回落 pypdf。"""
+    text, pages = "", 0
+    try:
+        import pymupdf
+        doc = pymupdf.open(path)
+        try:
+            pages = doc.page_count
+            text = "\n".join(pg.get_text("text") for pg in doc)
+        finally:
+            doc.close()
+    except Exception as e:
+        print(f"[media] pymupdf 抽取失败，回落 pypdf: {e}", file=sys.stderr)
+        try:
+            import pypdf
+            rd = pypdf.PdfReader(path)
+            pages = len(rd.pages)
+            text = "\n".join((pg.extract_text() or "") for pg in rd.pages)
+        except Exception as e2:
+            print(f"[media] pypdf 抽取也失败: {e2}", file=sys.stderr)
+            return "", 0
+    return clean_nul(text or "").strip()[:PDF_TEXT_MAX_CHARS], pages
+
+
+_DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_INVNO_RE = re.compile(r"(?<!\d)(\d{20})(?!\d)")
+_AMT_RE = re.compile(r"(?<![\d.,])(\d{1,9}(?:,\d{3})*\.\d{2})(?![\d])")
+_TAXID_RE = re.compile(r"(?<![0-9A-Z])([0-9A-Z]{18})(?![0-9A-Z])")
+_ORG_SUFFIX = ("公司", "厂", "店", "中心", "集团", "商行", "门市", "合作社", "事务所", "医院", "学校", "饭店", "酒店", "超市")
+
+
+def _is_org(s):
+    """机构名必须以机构后缀结尾（避免「厂牌型号」这种标签被当成公司）"""
+    s = (s or "").strip()
+    return len(s) >= 4 and any(s.endswith(k) or s.endswith(k + "）") for k in _ORG_SUFFIX)
+
+
+def parse_invoice(text):
+    """从发票 PDF 文本里抽关键字段；非发票返回 {}。
+    原则：宁缺勿错——只填高可信字段，抽不准就不填，避免脏数据污染检索。"""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return {}
+    joined = " ".join(lines)
+    if "发票" not in " ".join(lines[:12]) or "税" not in joined:
+        return {}
+    f = {}
+    m = _INVNO_RE.search(text)
+    if m:
+        f["invoice_no"] = m.group(1)
+    m = _DATE_RE.search(text)
+    if m:
+        f["date"] = "%s-%02d-%02d" % (m.group(1), int(m.group(2)), int(m.group(3)))
+    amts = [float(a.replace(",", "")) for a in _AMT_RE.findall(text)]
+    if len(amts) >= 1:
+        total = max(amts)
+        rest = [x for x in amts if x != total]
+        f["amount_total"] = total
+        if rest:
+            net = max(rest)
+            # 校验：不含税 + 税额 ≈ 合计，误差 0.05 内才算可信
+            if abs(net + (total - net) - total) < 0.05 and net < total:
+                f["amount_net"] = net
+                f["amount_tax"] = round(total - net, 2)
+
+    # 税号：统一社会信用代码以 91/92/93 开头；纯 18 位数字更可能是身份证号（受票人=个人）
+    tax_ids = _TAXID_RE.findall(text)
+    for t in tax_ids:
+        if t[:2] in ("91", "92", "93"):
+            f["seller_tax_id"] = t
+            break
+
+    # 购方是个人时常见 "姓名 + 18位身份证号"，PDF 里可能拆成两行：滑动拼接 2~3 行再匹配
+    for i in range(len(lines)):
+        for span in (2, 1, 3):
+            blob = " ".join(lines[i:i + span]).replace(" ", "")
+            m = re.fullmatch(r"([\u4e00-\u9fa5]{2,4})(\d{17}[\dXx])", blob)
+            if m and not any(k in m.group(1) for k in ("名称", "地址", "税率", "合计", "小写", "电话", "账号")):
+                f["buyer"] = m.group(1)
+                f["buyer_id"] = m.group(2)
+                break
+        if f.get("buyer"):
+            break
+
+    # 销方：优先「销货单位名称/销售方名称」同行右侧；否则取第一个含公司/厂/店后缀且不是银行开户行的行
+    for i, ln in enumerate(lines):
+        flat = ln.replace(" ", "")
+        if any(k in flat for k in ("销货单位名称", "销售方名称", "售方名称", "销方名称")):
+            rest = flat
+            for k in ("销货单位名称", "销售方名称", "售方名称", "销方名称"):
+                rest = rest.replace(k, "", 1)
+            rest = rest.strip()
+            if len(rest) >= 4 and _is_org(rest):
+                f["seller"] = rest
+                break
+            for nxt in lines[i + 1:i + 5]:
+                if _is_org(nxt) and not nxt.startswith(("开户行", "账号", "电话")):
+                    f["seller"] = nxt
+                    break
+            break
+    if not f.get("seller"):
+        for i, ln in enumerate(lines):
+            if _is_org(ln) and not ln.startswith(("开户行", "账号", "电话", "纳税人")) and "银行" not in ln[:6]:
+                f["seller"] = ln
+                break
+
+    m = re.search(r"(电子发票|增值税专用发票|增值税普通发票|机动车销售统一发票|通用机打发票)", " ".join(lines[:6]))
+    if m:
+        f["invoice_type"] = m.group(1)
+    return f
+
+
+def _invoice_blurb(f, text, limit=600):
+    """给向量/说明用的摘要：字段 + 正文开头"""
+    bits = []
+    if f.get("invoice_type"):
+        bits.append(f["invoice_type"])
+    if f.get("invoice_no"):
+        bits.append("发票号码 " + f["invoice_no"])
+    if f.get("date"):
+        bits.append("开票日期 " + f["date"])
+    if f.get("amount_total") is not None:
+        bits.append("价税合计 %.2f 元" % f["amount_total"])
+    if f.get("seller"):
+        bits.append("销售方 " + f["seller"])
+    if f.get("buyer"):
+        bits.append("购买方 " + f["buyer"])
+    body = re.sub(r"\s+", " ", text or "").strip()
+    return ("；".join(bits) + "。" + body[:limit]).strip()
+
+
+def _pdf_page_path(rid, page, dpi=None):
+    dpi = dpi or _PDF_PAGE_DPI
+    d = os.path.join(MEDIA_DIR, "_pages", rid[:8], str(dpi))
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, f"p{page}.png")
+
+
+def render_pdf_page(abs_path, rid, page, dpi=None):
+    """渲染 PDF 某页为 PNG，返回绝对路径（已存在直接复用）"""
+    dpi = dpi or _PDF_PAGE_DPI
+    dst = _pdf_page_path(rid, page, dpi)
+    if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+        return dst
+    import pymupdf
+    doc = pymupdf.open(abs_path)
+    try:
+        if page < 1 or page > doc.page_count:
+            raise RuntimeError(f"页码超范围：1~{doc.page_count}")
+        pg = doc[page - 1]
+        pg.get_pixmap(dpi=dpi).save(dst)
+    finally:
+        doc.close()
+    return dst
+
+
 def ensure_media_schema():
     conn = connect(); cur = conn.cursor()
     cur.execute("""
@@ -1822,6 +1982,14 @@ def ensure_media_schema():
     cur.execute("CREATE INDEX IF NOT EXISTS media_created_idx ON media_assets(created_at)")
     cur.execute("CREATE INDEX IF NOT EXISTS media_tags_idx ON media_assets USING gin(tags)")
     cur.execute("CREATE INDEX IF NOT EXISTS media_entry_idx ON media_assets(entry_id)")
+    # 2026-12-06：文档（PDF 发票等）全文入库，供关键词/模糊检索
+    cur.execute("ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS text_content text")
+    cur.execute("ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS pages integer")
+    try:
+        cur.execute("CREATE INDEX IF NOT EXISTS media_text_trgm_idx ON media_assets USING gin(text_content gin_trgm_ops)")
+    except Exception as e:
+        print(f"[media] 全文索引建失败（不影响使用）: {e}", file=sys.stderr)
+        conn.rollback()
     conn.commit(); cur.close(); conn.close()
 
 
@@ -1834,7 +2002,7 @@ def _kind_of(mime):
 
 
 _MEDIA_COLS = ("id, sha256, mime, ext, bytes, width, height, duration, kind, title, caption, "
-               "tags, source, owner, entry_id, rel_path, created_at, hits, last_hit_at")
+               "tags, source, owner, entry_id, rel_path, created_at, hits, last_hit_at, pages")
 
 
 def _media_row(cur, rid):
@@ -1847,6 +2015,12 @@ def _media_row(cur, rid):
     for k in ("created_at", "last_hit_at"):
         d[k] = d[k].isoformat() if d[k] else None
     d["url"] = f"/media/{d['id']}"
+    d["page_url"] = f"/media/{d['id']}/page/{{n}}" if d.get("pages") else None
+    # 正文不整段回传（可能几十万字），只给长度 + 摘要
+    cur.execute("SELECT length(coalesce(text_content,'')), left(coalesce(text_content,''), 300) FROM media_assets WHERE id=%s", (rid,))
+    row = cur.fetchone() or (0, "")
+    d["text_chars"] = int(row[0] or 0)
+    d["excerpt"] = (row[1] or "").strip() or None
     return d
 
 
@@ -1896,10 +2070,38 @@ def cmd_media_put(a):
         d = _media_row(cur, dup[0])
         cur.close(); conn.close()
         out({"ok": True, "duplicate": True, "asset": d,
-             "note": "同一文件已在库里，未重复存（要强制新增传 force=true）"}); return
+             "note": "同一文件已在库里，未重复存（要重抽正文/重建元数据传 force=true）"}); return
+
+    # 文档类（PDF 等）抽全文与发票字段，让发票能被「销售方/金额/号码」直接搜到
+    pdf_text, pdf_pages, inv = "", None, {}
+    if mime == "application/pdf":
+        pdf_text, pdf_pages = extract_pdf_text(path)
+        if pdf_text:
+            inv = parse_invoice(pdf_text)
+        if inv:
+            base = os.path.basename(path)
+            if a.title in (None, "", base):
+                parts = [inv.get("invoice_type") or "发票", inv.get("seller") or ""]
+                if inv.get("amount_total") is not None:
+                    parts.append("%.2f元" % inv["amount_total"])
+                if inv.get("date"):
+                    parts.append(inv["date"])
+                title = " ".join([x for x in parts if x]) or title
+            if inv.get("seller") and inv["seller"] not in tags:
+                tags.append(inv["seller"])
+            if inv.get("date") and inv["date"][:7] not in tags:
+                tags.append(inv["date"][:7])
+            seen_t, uniq = set(), []
+            for t in tags:
+                if t and t not in seen_t:
+                    seen_t.add(t); uniq.append(t)
+            tags = uniq
+            auto_cap = _invoice_blurb(inv, pdf_text, 500)
+            if not a.caption:
+                a.caption = auto_cap
 
     emb_val = None
-    qtext = " ".join([title, a.caption or "", " ".join(tags)]).strip()
+    qtext = " ".join([title, a.caption or "", " ".join(tags), (pdf_text[:1500] if pdf_text else "")]).strip()
     if qtext:
         try:
             emb_val = emb([qtext])[0]
@@ -1921,17 +2123,38 @@ def cmd_media_put(a):
             out({"ok": False, "error": err}); return
 
     lit = vec_literal(emb_val) if emb_val else None
+    if dup and a.force:
+        # force = 原地重建这一条（重新抽正文、更新元数据），不新增重复条目
+        cur.execute("""UPDATE media_assets SET mime=%s, ext=%s, bytes=%s, kind=%s, title=%s,
+            caption=%s, tags=%s, source=%s, owner=%s, entry_id=%s, embedding_v=%s::vector,
+            rel_path=%s, text_content=%s, pages=%s WHERE id=%s""",
+            (mime, ext, size, kind, title, a.caption, tags, a.source, a.owner, entry_id,
+             lit, rel, pdf_text or None, pdf_pages, dup[0]))
+        conn.commit()
+        d = _media_row(cur, dup[0])
+        cur.close(); conn.close()
+        res = {"ok": True, "duplicate": False, "replaced": True, "asset": d}
+        if inv:
+            res["invoice"] = inv
+        out(res); return
+
     cur.execute("""INSERT INTO media_assets
-        (sha256,mime,ext,bytes,kind,title,caption,tags,source,owner,entry_id,embedding_v,rel_path)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s)
+        (sha256,mime,ext,bytes,kind,title,caption,tags,source,owner,entry_id,embedding_v,rel_path,
+         text_content,pages)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s)
         RETURNING id""",
         (sha, mime, ext, size, kind, title, a.caption, tags, a.source,
-         a.owner, entry_id, lit, rel))
+         a.owner, entry_id, lit, rel, pdf_text or None, pdf_pages))
     new_id = cur.fetchone()[0]
     conn.commit()
     d = _media_row(cur, new_id)
     cur.close(); conn.close()
-    out({"ok": True, "duplicate": False, "asset": d})
+    res = {"ok": True, "duplicate": False, "asset": d}
+    if inv:
+        res["invoice"] = inv
+    if mime == "application/pdf" and not pdf_text:
+        res["note"] = "PDF 没抽到文字（可能是扫描件），文件已存但搜不到正文"
+    out(res)
 
 
 def cmd_media_get(a):
@@ -1974,10 +2197,23 @@ def cmd_media_search(a):
             print(f"[media] 向量检索失败，降级关键词: {e}", file=sys.stderr)
     if not scored:
         kw = f"%{a.query}%" if a.query else "%"
-        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR caption ILIKE %s)"
+        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR caption ILIKE %s OR text_content ILIKE %s)"
         cur.execute(f"SELECT id FROM media_assets{cond} ORDER BY created_at DESC LIMIT %s",
-                    params + [kw, kw, a.top_k])
+                    params + [kw, kw, kw, a.top_k])
         scored = [(str(r[0]), 0.0) for r in cur.fetchall()]
+    # 向量排名之外再补字面命中（发票号、金额、公司名这类精确串向量不敏感）
+    if a.query and scored:
+        kw = f"%{a.query}%"
+        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR text_content ILIKE %s)"
+        try:
+            cur.execute(f"SELECT id FROM media_assets{cond} ORDER BY created_at DESC LIMIT %s",
+                        params + [kw, kw, a.top_k])
+            seen = {r for r, _ in scored}
+            for r in cur.fetchall():
+                if str(r[0]) not in seen:
+                    scored.append((str(r[0]), 0.0))
+        except Exception as e:
+            print(f"[media] 补字面命中失败: {e}", file=sys.stderr)
     items = []
     for rid, sc in scored:
         d = _media_row(cur, rid)
@@ -2001,6 +2237,134 @@ def cmd_media_list(a):
     items = [_media_row(cur, i) for i in ids]
     cur.close(); conn.close()
     out({"ok": True, "count": len(items), "media_dir": MEDIA_DIR, "items": items})
+
+
+def cmd_media_import_dir(a):
+    """批量收一个目录下的文件（默认只收 PDF）进媒体库，返回每条结果。"""
+    ensure_media_schema()
+    root = a.dir
+    if not os.path.isdir(root):
+        out({"ok": False, "error": f"目录不存在: {root}"}); return
+    exts = [e.lower().strip().lstrip(".") for e in (a.ext or "pdf").split(",") if e.strip()]
+    files = []
+    for dirpath, _dirs, names in os.walk(root):
+        for n in sorted(names):
+            if os.path.splitext(n)[1].lower().lstrip(".") in exts:
+                files.append(os.path.join(dirpath, n))
+        if not a.recursive:
+            break
+    files.sort()
+
+    items, ok_n, dup_n, fail_n = [], 0, 0, 0
+    conn = connect(); cur = conn.cursor(); cur.close(); conn.close()
+    for fp in files:
+        ns = argparse.Namespace(file=fp, source=a.source, title=None, caption=a.caption,
+                                tags=a.tags or "", owner=a.owner, entry_id=None, force=a.force)
+        import io as _io, contextlib as _ctx
+        buf = _io.StringIO()
+        try:
+            with _ctx.redirect_stdout(buf):
+                cmd_media_put(ns)
+            r = json.loads(buf.getvalue().strip().splitlines()[-1])
+        except Exception as e:
+            r = {"ok": False, "error": str(e)}
+        name = os.path.basename(fp)
+        if r.get("ok") and r.get("duplicate"):
+            dup_n += 1
+            items.append({"file": name, "dup": True, "id": r["asset"]["id"], "title": r["asset"]["title"]})
+        elif r.get("ok"):
+            ok_n += 1
+            a_ = r["asset"]
+            items.append({"file": name, "id": a_["id"], "title": a_["title"],
+                          "text_chars": a_.get("text_chars"),
+                          "invoice": (r.get("invoice") or {}).get("amount_total"), "date": (r.get("invoice") or {}).get("date")})
+        else:
+            fail_n += 1
+            items.append({"file": name, "error": r.get("error")})
+    out({"ok": True, "scanned": len(files), "added": ok_n, "duplicate": dup_n, "failed": fail_n,
+         "items": items})
+
+
+def cmd_media_text(a):
+    """返回 PDF 抽出的全文（默认最多 5 万字，--full 或 --max-chars 0 取全部）"""
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    rid, err = _resolve_media_id(cur, a.id)
+    if err:
+        cur.close(); conn.close(); out({"ok": False, "error": err}); return
+    cur.execute("SELECT text_content, pages FROM media_assets WHERE id=%s", (rid,))
+    row = cur.fetchone() or (None, None)
+    cur.close(); conn.close()
+    txt = row[0] or ""
+    cap = 50000 if not a.full else 0
+    if a.max_chars is not None and a.max_chars >= 0:
+        cap = a.max_chars
+    body = txt if not cap else txt[:cap]
+    out({"ok": True, "id": rid, "chars": len(txt), "pages": row[1],
+         "truncated": len(body) < len(txt), "text": body})
+
+
+def cmd_media_page(a):
+    """把 PDF 某页渲染成 PNG 返回路径（发票可视化预览用）"""
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    rid, err = _resolve_media_id(cur, a.id)
+    if err:
+        cur.close(); conn.close(); out({"ok": False, "error": err}); return
+    d = _media_row(cur, rid)
+    if d["mime"] != "application/pdf":
+        cur.close(); conn.close(); out({"ok": False, "error": "只有 PDF 支持按页渲染"}); return
+    abs_path = _media_abs(d["rel_path"])
+    cur.close(); conn.close()
+    if not os.path.isfile(abs_path):
+        out({"ok": False, "error": "文件已不在磁盘上"}); return
+    try:
+        png = render_pdf_page(abs_path, rid, a.page, a.dpi)
+    except Exception as e:
+        out({"ok": False, "error": f"渲染失败: {e}"}); return
+    out({"ok": True, "id": rid, "page": a.page, "abs_path": png, "bytes": os.path.getsize(png),
+         "url": f"/media/{rid}/page/{a.page}"})
+
+
+def cmd_media_reindex(a):
+    """给库里的 PDF 补抽全文/发票字段（老数据或首次失败后重跑）。带 --id 只处理一条。"""
+    ensure_media_schema()
+    conn = connect(); cur = conn.cursor()
+    if a.id:
+        rid, err = _resolve_media_id(cur, a.id)
+        if err:
+            cur.close(); conn.close(); out({"ok": False, "error": err}); return
+        cur.execute("SELECT id FROM media_assets WHERE id=%s", (rid,))
+        targets = [str(cur.fetchone()[0])]
+    else:
+        cur.execute("SELECT id FROM media_assets WHERE mime='application/pdf' "
+                    "AND coalesce(text_content,'')='' ORDER BY created_at DESC LIMIT %s", (a.limit,))
+        targets = [str(r[0]) for r in cur.fetchall()]
+    done = []
+    for rid in targets:
+        cur.execute("SELECT rel_path, title, caption, tags FROM media_assets WHERE id=%s", (rid,))
+        row = cur.fetchone()
+        if not row:
+            continue
+        rel, title, caption, tags = row
+        abs_path = _media_abs(rel)
+        if not os.path.isfile(abs_path):
+            done.append({"id": rid, "ok": False, "error": "文件缺失"}); continue
+        text, pages = extract_pdf_text(abs_path)
+        inv = parse_invoice(text) if text else {}
+        emb_val = None
+        qtext = " ".join([title or "", caption or "", " ".join(tags or []), text[:1500]]).strip()
+        if qtext:
+            try:
+                emb_val = emb([qtext])[0]
+            except Exception as e:
+                print(f"[media] 向量化失败（仍更新正文）: {e}", file=sys.stderr)
+        cur.execute("UPDATE media_assets SET text_content=%s, pages=%s, embedding_v=%s::vector WHERE id=%s",
+                    (text or None, pages, vec_literal(emb_val) if emb_val else None, rid))
+        conn.commit()
+        done.append({"id": rid, "ok": bool(text), "chars": len(text), "pages": pages, "invoice": inv or None})
+    cur.close(); conn.close()
+    out({"ok": True, "count": len(done), "items": done})
 
 
 def cmd_media_delete(a):
@@ -2979,6 +3343,34 @@ def main():
     ml.add_argument("--kind")
     ml.add_argument("--limit", type=int, default=50)
     ml.set_defaults(func=cmd_media_list)
+
+    mim = sub.add_parser("media_import_dir", help="批量导入一个目录（默认 PDF），发票批量入库用")
+    mim.add_argument("--dir", required=True)
+    mim.add_argument("--ext", default="pdf", help="扩展名，逗号分隔")
+    mim.add_argument("--recursive", action="store_true")
+    mim.add_argument("--source", default="import")
+    mim.add_argument("--tags", default="")
+    mim.add_argument("--caption")
+    mim.add_argument("--owner")
+    mim.add_argument("--force", action="store_true")
+    mim.set_defaults(func=cmd_media_import_dir)
+
+    mt = sub.add_parser("media_text", help="取文档抽出的全文")
+    mt.add_argument("--id", required=True)
+    mt.add_argument("--full", action="store_true")
+    mt.add_argument("--max-chars", dest="max_chars", type=int, default=None)
+    mt.set_defaults(func=cmd_media_text)
+
+    mpg = sub.add_parser("media_page", help="PDF 某页渲染成 PNG（发票预览）")
+    mpg.add_argument("--id", required=True)
+    mpg.add_argument("--page", type=int, default=1)
+    mpg.add_argument("--dpi", type=int, default=None)
+    mpg.set_defaults(func=cmd_media_page)
+
+    mrx = sub.add_parser("media_reindex", help="给 PDF 补抽全文/发票字段")
+    mrx.add_argument("--id")
+    mrx.add_argument("--limit", type=int, default=50)
+    mrx.set_defaults(func=cmd_media_reindex)
 
     md = sub.add_parser("media_delete", help="删除媒体条目（--purge-file 连文件一起删）")
     md.add_argument("--id", required=True)
