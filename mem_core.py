@@ -1822,7 +1822,11 @@ def extract_pdf_text(path):
 
 
 _DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_DATE_PLAIN_RE = re.compile(r"^\s*(\d{4})\s+(\d{1,2})\s+(\d{1,2})\s*$", re.M)
 _INVNO_RE = re.compile(r"(?<!\d)(\d{20})(?!\d)")
+# 老式增值税电子普通发票：发票代码 12 位、发票号码 8 位，各自单独成行
+_INVNO_8_RE = re.compile(r"^\s*(\d{8})\s*$", re.M)
+_INVCODE_RE = re.compile(r"^\s*(\d{12})\s*$", re.M)
 _AMT_RE = re.compile(r"(?<![\d.,])(\d{1,9}(?:,\d{3})*\.\d{2})(?![\d])")
 _TAXID_RE = re.compile(r"(?<![0-9A-Z])([0-9A-Z]{18})(?![0-9A-Z])")
 _ORG_SUFFIX = ("公司", "厂", "店", "中心", "集团", "商行", "门市", "合作社", "事务所", "医院", "学校", "饭店", "酒店", "超市")
@@ -1841,15 +1845,35 @@ def parse_invoice(text):
     if not lines:
         return {}
     joined = " ".join(lines)
-    if "发票" not in " ".join(lines[:12]) or "税" not in joined:
+    # 老版式（2022 及以前）发票标题常出现在文本中后段，不能只看前 12 行。
+    # 判据放宽为：全文出现「发票」且出现税相关字样，或存在 12 位发票代码行。
+    has_inv_word = "发票" in joined
+    has_tax_word = ("税" in joined) or ("价税合计" in joined)
+    has_inv_code_line = any(re.fullmatch(r"\d{12}", ln) for ln in lines)
+    if not ((has_inv_word and has_tax_word) or has_inv_code_line):
         return {}
     f = {}
     m = _INVNO_RE.search(text)
     if m:
         f["invoice_no"] = m.group(1)
+    else:
+        # 老式（≈2022 及以前）增值税电子普通发票：发票代码 12 位 + 发票号码 8 位，各占一行
+        # 号码必须在代码行之后找，避免把金额/校验码的数字误当号码
+        code_idx = next((i for i, ln in enumerate(lines) if re.fullmatch(r"\d{12}", ln)), None)
+        if code_idx is not None:
+            f["invoice_code"] = lines[code_idx]
+            for nxt in lines[code_idx + 1:code_idx + 6]:
+                if re.fullmatch(r"\d{8}", nxt):
+                    f["invoice_no"] = nxt
+                    break
     m = _DATE_RE.search(text)
     if m:
         f["date"] = "%s-%02d-%02d" % (m.group(1), int(m.group(2)), int(m.group(3)))
+    else:
+        # 老版式把「年 月 日」拆成三行，日期单独成行写成 "2022  09  28"
+        m = _DATE_PLAIN_RE.search(text)
+        if m:
+            f["date"] = "%s-%02d-%02d" % (m.group(1), int(m.group(2)), int(m.group(3)))
     amts = [float(a.replace(",", "")) for a in _AMT_RE.findall(text)]
     if len(amts) >= 1:
         total = max(amts)
@@ -1881,6 +1905,14 @@ def parse_invoice(text):
         if f.get("buyer"):
             break
 
+    # 老版式里个人抬头带内部编号，写成 "陈丹[4590]"（不是身份证号），只取姓名
+    if not f.get("buyer"):
+        for ln in lines:
+            m = re.fullmatch(r"([\u4e00-\u9fa5]{2,4})\[\d{1,8}\]", ln.replace(" ", ""))
+            if m:
+                f["buyer"] = m.group(1)
+                break
+
     # 销方：优先「销货单位名称/销售方名称」同行右侧；否则取第一个含公司/厂/店后缀且不是银行开户行的行
     for i, ln in enumerate(lines):
         flat = ln.replace(" ", "")
@@ -1903,7 +1935,7 @@ def parse_invoice(text):
                 f["seller"] = ln
                 break
 
-    m = re.search(r"(电子发票|增值税专用发票|增值税普通发票|机动车销售统一发票|通用机打发票)", " ".join(lines[:6]))
+    m = re.search(r"(机动车销售统一发票|增值税电子普通发票|增值税电子专用发票|电子发票|增值税专用发票|增值税普通发票|通用机打发票)", " ".join(lines[:12]))
     if m:
         f["invoice_type"] = m.group(1)
     return f
@@ -2185,6 +2217,22 @@ def cmd_media_search(a):
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
 
     scored = []
+    # 字面命中优先（2026-12-06 修）：发票号/公司名/商品名这类精确串，向量排名不可靠，
+    # 以前把它们以 score=0 追加到末尾 → 精确命中的反而垫底。现在字面命中排最前。
+    seen = set()
+    if a.query:
+        kw = f"%{a.query}%"
+        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR caption ILIKE %s OR text_content ILIKE %s)"
+        try:
+            cur.execute(f"SELECT id FROM media_assets{cond} ORDER BY created_at DESC LIMIT %s",
+                        params + [kw, kw, kw, a.top_k])
+            for r in cur.fetchall():
+                rid = str(r[0])
+                if rid not in seen:
+                    seen.add(rid)
+                    scored.append((rid, 1.0))
+        except Exception as e:
+            print(f"[media] 字面检索失败: {e}", file=sys.stderr)
     if a.query:
         try:
             qv = vec_literal(emb([a.query])[0])
@@ -2192,28 +2240,17 @@ def cmd_media_search(a):
                             FROM media_assets{wsql + (' AND ' if wsql else ' WHERE ')}embedding_v IS NOT NULL
                             ORDER BY embedding_v <=> %s::vector LIMIT %s""",
                         [qv] + params + [qv, a.top_k])
-            scored = [(str(r[0]), float(r[1])) for r in cur.fetchall()]
-        except Exception as e:
-            print(f"[media] 向量检索失败，降级关键词: {e}", file=sys.stderr)
-    if not scored:
-        kw = f"%{a.query}%" if a.query else "%"
-        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR caption ILIKE %s OR text_content ILIKE %s)"
-        cur.execute(f"SELECT id FROM media_assets{cond} ORDER BY created_at DESC LIMIT %s",
-                    params + [kw, kw, kw, a.top_k])
-        scored = [(str(r[0]), 0.0) for r in cur.fetchall()]
-    # 向量排名之外再补字面命中（发票号、金额、公司名这类精确串向量不敏感）
-    if a.query and scored:
-        kw = f"%{a.query}%"
-        cond = wsql + (" AND " if wsql else " WHERE ") + "(title ILIKE %s OR text_content ILIKE %s)"
-        try:
-            cur.execute(f"SELECT id FROM media_assets{cond} ORDER BY created_at DESC LIMIT %s",
-                        params + [kw, kw, a.top_k])
-            seen = {r for r, _ in scored}
             for r in cur.fetchall():
-                if str(r[0]) not in seen:
-                    scored.append((str(r[0]), 0.0))
+                rid = str(r[0])
+                if rid not in seen:
+                    seen.add(rid)
+                    scored.append((rid, float(r[1])))
         except Exception as e:
-            print(f"[media] 补字面命中失败: {e}", file=sys.stderr)
+            print(f"[media] 向量检索失败: {e}", file=sys.stderr)
+    if not scored:
+        cur.execute(f"SELECT id FROM media_assets{wsql} ORDER BY created_at DESC LIMIT %s",
+                    params + [a.top_k])
+        scored = [(str(r[0]), 0.0) for r in cur.fetchall()]
     items = []
     for rid, sc in scored:
         d = _media_row(cur, rid)
