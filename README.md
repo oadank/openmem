@@ -148,7 +148,7 @@ cp .env.example .env     # 编辑 PG / LLM / embedding；进程启动自动读�
 | `mh_reminder_delete` | 物理删除，不可恢复 |
 | `mh_reminder_scan` | 到期扫描，`channel="feishu"` 可直接推飞书 |
 
-### 媒体库（8）
+### 媒体库（9）
 
 | 工具 | 作用 |
 |---|---|
@@ -160,6 +160,7 @@ cp .env.example .env     # 编辑 PG / LLM / embedding；进程启动自动读�
 | `mh_media_import_dir` | 批量导入目录（默认收 PDF），发票一次性入库 |
 | `mh_media_page` | PDF 某页渲染成 PNG，核对版面用 |
 | `mh_media_reindex` | 给老 PDF 补抽全文 / 发票字段 |
+| `mh_media_fetch` | **直接把文件字节返回给 agent**（图片→image 块，PDF→resource 块），不依赖任何外链域名 |
 
 ### 提示词库 layer=`p`（5）
 
@@ -230,6 +231,14 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 | 去重 | sha256 唯一约束，同一文件重复入库不存两份 |
 | 检索 | 复用本机 BGE 向量，与记忆同源，中文描述可直接搜 |
 | 端口 | 与 MCP 同端口 3466，视频支持 Range 拖进度 |
+| 跨部署 | 链接只是「本机部署」的便利；别的 agent 要文件请用 `mh_media_fetch` 取字节，自己存盘/发对话/截图 |
+
+**数据库不隔离**：媒体元数据就在 openmem 自己的库里（库名默认 `openmem`，public schema，表 `media_assets`），
+和 `memory_entries` 同库不同表，但一样走 `mh_search` 之外的独立媒体检索。文件本体在 `media_store/`，
+已进 `.gitignore`，**不进 git、不随 clone 走**——换机器要自己拷 `media_store/`。
+
+**为什么推荐 `mh_media_fetch`**：直链里含部署方的域名/IP，别人用你这套代码时域名不同，链接就废了。
+`mh_media_fetch` 把 base64 塞进 MCP 响应，任何接得上的 agent 都能拿到同一个文件，自行保存并发送。
 
 | 路由 | 作用 |
 |---|---|
@@ -354,6 +363,7 @@ mh_write(content="…结论/坑…", source="<agent名>", layer="m",
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `OPENMEM_MEDIA_DIR` | `./media_store` | 媒体文件落盘目录 |
+| `OPENMEM_MEDIA_BASE_URL` | 空 | 媒体直链基址；空则用请求 Host 拼，部署方无需配 |
 | `OPENMEM_MEDIA_MAX_BYTES` | 2 GB | 单个媒体文件上限 |
 | `OPENMEM_PDF_TEXT_MAX` | 2000000 | 单个 PDF 入库正文最多存多少字 |
 | `OPENMEM_PDF_DPI` | 150 | PDF 按页渲染默认 DPI |

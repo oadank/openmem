@@ -103,6 +103,18 @@ function parseCore(raw) {
 const T = (text, isError = false) => ({ content: [{ type: 'text', text }], ...(isError ? { isError } : {}) });
 const J = (obj) => T(JSON.stringify(obj, null, 2));
 
+// 媒体直链基址（2026-12-06）：以前写死成某个 tailnet IP，别人部署本项目后链接必然错。
+// 优先级：OPENMEM_MEDIA_BASE_URL（部署方自配）→ 最近一次请求的 Host 头 → 本机回环。
+// 跨部署把文件交给 agent 请优先用 mh_media_fetch（直接回字节），链接只作辅助。
+const MEDIA_BASE = String(process.env.OPENMEM_MEDIA_BASE_URL || '').replace(/\/+$/, '');
+let lastRequestHost = '';
+function mediaUrl(p) {
+  if (!p) return p;
+  if (MEDIA_BASE) return MEDIA_BASE + p;
+  if (lastRequestHost) return `http://${lastRequestHost}${p}`;
+  return `http://127.0.0.1:${HTTP_PORT || 3466}${p}`;
+}
+
 // wildcards 词库缓存（2026-10-01）：文件加载一次常驻内存，bot 随机抽取秒回。
 // 词库本体在 _local/wildcards/*.txt，与经验记忆/提示词库(layer=p)三方隔离，不进任何检索。
 const WC_CACHE = new Map();
@@ -452,7 +464,7 @@ function createOpenmemServer() {
         if (p.entry_id) a.push('--entry-id', p.entry_id);
         if (p.force) a.push('--force');
         const r = parseCore(await runCore(a));
-        if (r && r.asset) r.asset.url_full = `http://100.108.133.82:3466${r.asset.url}`;
+        if (r && r.asset) r.asset.url_full = mediaUrl(r.asset.url);
         return J(r);
       } catch (e) { return T(`媒体入库失败: ${e.message}`, true); }
     });
@@ -462,7 +474,7 @@ function createOpenmemServer() {
     async (p) => {
       try {
         const r = parseCore(await runCore(['media_get', '--id', p.id, '--count-hit']));
-        if (r && r.asset) r.asset.url_full = `http://100.108.133.82:3466${r.asset.url}`;
+        if (r && r.asset) r.asset.url_full = mediaUrl(r.asset.url);
         return J(r);
       } catch (e) { return T(`取媒体失败: ${e.message}`, true); }
     });
@@ -480,7 +492,7 @@ function createOpenmemServer() {
           '--tags', (p.tags || []).join(',')];
         if (p.kind) a.push('--kind', p.kind);
         const r = parseCore(await runCore(a));
-        if (r && r.items) r.items.forEach(i => { i.url_full = `http://100.108.133.82:3466${i.url}`; });
+        if (r && r.items) r.items.forEach(i => { i.url_full = mediaUrl(i.url); });
         return J(r);
       } catch (e) { return T(`媒体检索失败: ${e.message}`, true); }
     });
@@ -495,7 +507,7 @@ function createOpenmemServer() {
         const a = ['media_list', '--limit', String(p.limit)];
         if (p.kind) a.push('--kind', p.kind);
         const r = parseCore(await runCore(a));
-        if (r && r.items) r.items.forEach(i => { i.url_full = `http://100.108.133.82:3466${i.url}`; });
+        if (r && r.items) r.items.forEach(i => { i.url_full = mediaUrl(i.url); });
         return J(r);
       } catch (e) { return T(`列媒体失败: ${e.message}`, true); }
     });
@@ -550,7 +562,7 @@ function createOpenmemServer() {
         const r = parseCore(await runCore(a, 120000));
         if (r && r.ok) {
           r.abs_path = r.abs_path;
-          r.url_full = `http://100.108.133.82:3466${r.url}`;
+          r.url_full = mediaUrl(r.url);
         }
         return J(r);
       } catch (e) { return T(`PDF 渲染失败: ${e.message}`, true); }
@@ -568,6 +580,67 @@ function createOpenmemServer() {
         const r = parseCore(await runCore(a, 600000));
         return J(r);
       } catch (e) { return T(`重抽正文失败: ${e.message}`, true); }
+    });
+
+  // 【媒体·取文件本体】2026-12-06：链接是「本机部署」的产物，别人 clone 本项目后没有同样的域名。
+  // 所以给 agent 一条不依赖任何域名/网络的路：直接把文件字节塞进 MCP 响应，agent 落盘后自己发。
+  s.tool('mh_media_fetch',
+    '【媒体·取文件本体】把库里一件媒体的**真实文件内容**直接返回给调用方，不依赖任何外链域名，跨机器/跨部署都能用。' +
+    '图片返回 image 内容块；PDF/其他文件返回 resource 内容块（base64 blob，mimeType 真实），客户端可存成本地文件。' +
+    '典型用法：要发票 → mh_media_search 拿到 id → mh_media_fetch 拿 PDF → 自己保存后附到自己的对话/聊天里，需要截图就再调 mh_media_page 拿该页 PNG。' +
+    'as=auto 按 mime 决定；as=page 直接返回第 page 页 PNG（PDF 预览图，最省事地发给客户看）。',
+    {
+      id: z.string().min(6).describe('媒体 id（完整 uuid 或 ≥6 位短前缀）'),
+      as: z.enum(['auto', 'image', 'pdf', 'blob', 'page']).default('auto')
+        .describe('auto=按类型（图片→image 块，PDF/文件→resource 块）；page=PDF 指定页渲染成 PNG 图片块'),
+      page: z.number().min(1).default(1).describe('as=page 时的页码，从 1 开始'),
+      dpi: z.number().min(72).max(300).default(150).describe('as=page 时的渲染 DPI'),
+      max_bytes: z.number().min(1024).max(64 * 1024 * 1024).default(16 * 1024 * 1024)
+        .describe('超过这个大小就拒绝（防止把 agent 上下文撑爆），默认 16MB')
+    },
+    async (p) => {
+      try {
+        const r = parseCore(await runCore(['media_get', '--id', p.id, '--count-hit']));
+        if (!r || !r.ok) return T(`取媒体失败: ${(r && r.error) || '未找到'}`, true);
+        const asset = r.asset;
+        let abs = r.abs_path, mime = asset.mime || 'application/octet-stream';
+
+        // as=page：PDF 转成第 N 页 PNG，agent 可直接当图片发（截图效果，不用自己转）
+        if (p.as === 'page') {
+          const a = ['media_page', '--id', p.id, '--page', String(p.page), '--dpi', String(p.dpi)];
+          const pr = parseCore(await runCore(a, 120000));
+          if (!pr.ok) return T(`PDF 渲染失败: ${pr.error}`, true);
+          abs = pr.abs_path; mime = 'image/png';
+        }
+
+        if (!abs || !existsSync(abs)) return T('文件已不在磁盘上（记录还在，实体丢了）', true);
+        const st = statSync(abs);
+        if (st.size > p.max_bytes) {
+          return T(`文件 ${(st.size / 1048576).toFixed(1)}MB 超过 max_bytes=${(p.max_bytes / 1048576).toFixed(0)}MB，` +
+            `可放宽 max_bytes 或用 as=page 取单页 PNG`, true);
+        }
+        const b64 = readFileSync(abs).toString('base64');
+        const isImg = /^image\//.test(mime);
+        const wantImg = p.as === 'image' || (p.as === 'auto' && isImg) || p.as === 'page';
+        const meta = {
+          ok: true, id: asset.id, title: asset.title, mime, bytes: st.size,
+          invoice: asset.invoice || undefined, text_chars: asset.text_chars,
+          note: wantImg ? '已按 image 内容块返回，直接展示或存成图片即可'
+                        : '已按 resource 内容块返回 base64，存成本地文件即可（PDF 可再调 mh_media_page 出截图）'
+        };
+        if (wantImg) {
+          return { content: [
+            { type: 'text', text: JSON.stringify(meta, null, 2) },
+            { type: 'image', data: b64, mimeType: mime }
+          ] };
+        }
+        return { content: [
+          { type: 'text', text: JSON.stringify(meta, null, 2) },
+          { type: 'resource', resource: {
+              uri: `openmem://media/${asset.id}/${encodeURIComponent(asset.title || 'file')}`,
+              mimeType: mime, blob: b64 } }
+        ] };
+      } catch (e) { return T(`取文件失败: ${e.message}`, true); }
     });
 
   s.tool('mh_pr_write', '【提示词库·写入】把一条提示词索引卡写进独立的 prompt 库（layer=p，与记忆分池，不进 mh_search）。存的是「用途+适用模型(kind)+git正文路径+规则指纹+实测评分/seed」这类索引，不塞正文全文（正文在 git prompt-lib，防多真源漂移）。写前同样要先 mh_pr_search 查重、按提示领 mh_skill 票。' + PR_KINDS,
@@ -977,6 +1050,7 @@ async function main() {
     }, 10 * 60 * 1000);
 
     const httpServer = createServer(async (req, res) => {
+      if (req.headers.host) lastRequestHost = req.headers.host;
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS, DELETE');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, MCP-Protocol-Version');
