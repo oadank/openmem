@@ -56,6 +56,9 @@ _gate_state.json.tmp
 # 媒体库实体文件（入库只记元数据，文件走 media_store 本地）
 media_store/
 
+# 临时外链副本（share.ps1 落盘，含原始文件，绝不入库）
+tools/share_store/
+
 # 本地数据与备份，绝不入库（本仓库 public）：记忆全量导出 + 改前 .bak
 _local/
 *.bak-*
