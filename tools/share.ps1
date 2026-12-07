@@ -1,4 +1,4 @@
-<#
+﻿<#
   openmem 临时外链（默认 60 分钟）
   用法：
     .\share.ps1 -File "C:\path\to\invoice.pdf" [-Minutes 60] [-Title "电子发票"]
