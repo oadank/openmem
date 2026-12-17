@@ -1229,9 +1229,58 @@ def cmd_search(a):
         gate_mark_search(getattr(a, "requester", "") or "")
     except Exception:
         pass
+    # —— 跨池联动提示（2026-12-17）：任何新对话 AI 搜 mh_search 时，顺带扫书签与保密柜备注（绝不露密文）——
+    bookmark_hits = []
+    vault_hints = []
+    try:
+        q_raw = (a.query or "").strip()
+        q_lower = q_raw.lower()
+        terms = [t for t in re.split(r"[\s,，;/|的登录账号密码链接网址]+", q_lower) if len(t) >= 2]
+        if not terms and q_lower:
+            terms = [q_lower]
+
+        cur.execute("SELECT to_regclass('public.bookmarks'), to_regclass('public.vault_secrets')")
+        has_bm, has_vt = cur.fetchone()
+
+        if has_bm:
+            q_vec_str = "[" + ",".join(repr(float(x)) for x in q_vec) + "]"
+            cur.execute("""
+                SELECT title, url, note, aliases, tags,
+                       CASE WHEN embedding_v IS NOT NULL THEN 1.0 - (embedding_v <=> %s::vector) ELSE 0.0 END AS sim
+                FROM bookmarks
+            """, (q_vec_str,))
+            bm_scored = []
+            for title, url, note, aliases, tags, sim in cur.fetchall():
+                hay = " ".join([title or "", " ".join(aliases or []), " ".join(tags or []), note or "", url or ""]).lower()
+                exact = 1.0 if q_lower in hay else 0.0
+                thit = sum(1 for t in terms if t in hay) / max(1, len(terms)) if terms else 0.0
+                sem = float(sim or 0.0)
+                if exact > 0 or thit > 0 or sem >= 0.50:
+                    bm_scored.append((exact * 2.0 + thit + sem * 0.8, {"title": title, "url": url, "note": note or ""}))
+            bm_scored.sort(key=lambda x: x[0], reverse=True)
+            bookmark_hits = [x[1] for x in bm_scored[:3]]
+
+        if has_vt and terms:
+            cur.execute("SELECT key, note FROM vault_secrets")
+            for vkey, vnote in cur.fetchall():
+                hay = f"{vkey or ''} {vnote or ''}".lower()
+                if any(t in hay for t in terms):
+                    vault_hints.append({
+                        "key": vkey,
+                        "note": vnote or "",
+                        "action": "请直接调用 mh_vault_get(key) 生成网页输密解锁的阅后即焚链接发给老大（无需在聊天框里索要密码）"
+                    })
+    except Exception:
+        pass
+
     cur.close(); conn.close()
-    out({"ok": True, "results": scored, "pool": pool, "alias": alias_used,
-         "elapsed_ms": int((time.time() - t0) * 1000)})
+    res_obj = {"ok": True, "results": scored, "pool": pool, "alias": alias_used,
+               "elapsed_ms": int((time.time() - t0) * 1000)}
+    if bookmark_hits:
+        res_obj["bookmark_hits"] = bookmark_hits
+    if vault_hints:
+        res_obj["vault_hints"] = vault_hints
+    out(res_obj)
 
 # ── 工作内容隔离区（layer='w'，2026-11-20 老大工单）─────────────────
 # 领域隔离池：某个业务/项目领域的专有资料，与经验记忆(k/m)、提示词库(p)彻底分池。
@@ -1594,24 +1643,96 @@ def cmd_vault_set(a):
 
 def cmd_vault_get(a):
     key = (a.key or "").strip()
-    passphrase = a.passphrase or ""
+    passphrase = (getattr(a, "passphrase", "") or "")
     if not key:
         out({"ok": False, "error": "key 必填"}); return
-    if not passphrase:
-        out({"ok": False, "error": "必须提供访问密码（passphrase）"}); return
     conn = connect(); cur = conn.cursor()
     cur.execute(_VAULT_DDL)
     cur.execute("SELECT key, note, salt, nonce, ciphertext, created_by, updated_at FROM vault_secrets WHERE key=%s", (key,))
     r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
     if not r:
         out({"ok": False, "error": f"保密柜中未找到条目: {key}"}); return
+
+    import secrets as _sec
+    from datetime import timedelta as _td
+    share_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "share_store")
+    os.makedirs(share_dir, exist_ok=True)
+    token = _sec.token_hex(16)
+    now_dt = datetime.now(timezone(_td(hours=8)))
+    exp_dt = now_dt + _td(minutes=5)
+
+    # 没传密码 → 生成「网页内输密解锁 + 阅后即焚」挑战链接（聊天记录零密码留痕）
+    if not passphrase:
+        if getattr(a, "raw", False):
+            out({"ok": False, "error": "--raw 模式必须提供访问密码"}); return
+        meta_path = os.path.join(share_dir, f"{token}.json")
+        meta = {
+            "token": token,
+            "file": meta_path,
+            "name": f"{r[0]}.challenge",
+            "title": r[1] or r[0],
+            "ext": "challenge",
+            "created_at": now_dt.isoformat(),
+            "expiresAt": int(exp_dt.timestamp() * 1000),
+            "burnChallenge": True,
+            "vaultKey": r[0],
+            "triesLeft": 5,
+        }
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        out({
+            "ok": True,
+            "key": r[0],
+            "note": r[1] or "",
+            "burn_url": f"https://live.oadan.dpdns.org/s/{token}",
+            "mode": "challenge",
+            "expires_in": "5 分钟（请点开链接并在网页内输入访问密码，查看 1 次后即物理销毁，聊天零留痕）",
+            "created_by": r[5],
+            "updated_at": r[6].isoformat() if r[6] else None,
+        })
+        return
+
     try:
         secret = _vault_decrypt(r[0], passphrase, r[2], r[3], r[4])
     except Exception:
         out({"ok": False, "error": "访问密码错误，拒绝返回内容"}); return
+
+    if getattr(a, "raw", False):
+        out({
+            "ok": True, "key": r[0], "note": r[1] or "", "secret": secret,
+            "created_by": r[5], "updated_at": r[6].isoformat() if r[6] else None,
+        })
+        return
+
+    # 传了密码且非 raw → 生成直接解锁的阅后即焚链接
+    txt_path = os.path.join(share_dir, f"{token}.txt")
+    meta_path = os.path.join(share_dir, f"{token}.json")
+    raw_bytes = secret.encode("utf-8")
+    with open(txt_path, "wb") as f:
+        f.write(raw_bytes)
+    meta = {
+        "token": token,
+        "file": txt_path,
+        "name": f"{r[0]}.txt",
+        "title": r[1] or r[0],
+        "ext": "txt",
+        "bytes": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "created_at": now_dt.isoformat(),
+        "expiresAt": int(exp_dt.timestamp() * 1000),
+        "burnAfterRead": True,
+    }
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
     out({
-        "ok": True, "key": r[0], "note": r[1] or "", "secret": secret,
-        "created_by": r[5], "updated_at": r[6].isoformat() if r[6] else None,
+        "ok": True,
+        "key": r[0],
+        "note": r[1] or "",
+        "burn_url": f"https://live.oadan.dpdns.org/s/{token}",
+        "expires_in": "5 分钟（网页内点击解锁查看 1 次后立即物理销毁）",
+        "created_by": r[5],
+        "updated_at": r[6].isoformat() if r[6] else None,
     })
 
 
@@ -3632,9 +3753,10 @@ def main():
     vset.add_argument("--created_by", default="unknown-agent")
     vset.set_defaults(func=cmd_vault_set)
 
-    vget = sub.add_parser("vault_get", help="凭访问密码解密读取保密柜条目")
+    vget = sub.add_parser("vault_get", help="生成保密柜阅后即焚链接（不传密码则网页内输入密码解锁）")
     vget.add_argument("--key", required=True)
-    vget.add_argument("--passphrase", required=True)
+    vget.add_argument("--passphrase", default="")
+    vget.add_argument("--raw", action="store_true", help="返回明文（仅脚本内部调用）")
     vget.set_defaults(func=cmd_vault_get)
 
     sub.add_parser("vault_list", help="列出保密柜条目名称与备注（不暴露内容）").set_defaults(func=cmd_vault_list)

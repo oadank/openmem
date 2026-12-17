@@ -348,14 +348,16 @@ function createOpenmemServer() {
       } catch (e) { return T(`存入保密柜失败: ${e.message}`, true); }
     });
 
-  s.tool('mh_vault_get', '【保密柜·取回】必须先向老大索要访问密码并拿到口令后再调用本工具解密返回内容；口令错误会直接拒绝并返回失败。',
+  s.tool('mh_vault_get', '【保密柜·取回】当老大要某条账号密码或备用验证码时，直接传 key 调用本工具即可生成「网页内输密解锁 + 阅后即焚」一次性链接（无需在聊天框里让老大发密码，彻底做到聊天记录零密码留痕）。若老大主动给了 passphrase 也可一并传入。',
     {
-      key: z.string().min(1).max(120).describe('条目键名'),
-      passphrase: z.string().min(1).max(200).describe('老大提供的访问密码')
+      key: z.string().min(1).max(120).describe('条目键名（可先用 mh_vault_list 查）'),
+      passphrase: z.string().max(200).optional().describe('可选：不传则生成网页输密解锁链接（推荐，聊天不留密码）')
     },
     async (p) => {
       try {
-        return J(parseCore(await runCore(['vault_get', '--key', p.key, '--passphrase', p.passphrase], 60000)));
+        const a = ['vault_get', '--key', p.key];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        return J(parseCore(await runCore(a, 60000)));
       } catch (e) { return T(`读取保密柜失败: ${e.message}`, true); }
     });
 
