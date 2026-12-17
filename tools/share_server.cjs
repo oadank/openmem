@@ -44,6 +44,23 @@ function metaPath(token) {
   return path.join(ROOT, token + '.json');
 }
 
+const tokenLocks = new Map();
+function withTokenLock(token, fn) {
+  const prev = tokenLocks.get(token) || Promise.resolve();
+  const next = prev.then(() => fn(), () => fn());
+  const tracked = next.finally(() => {
+    if (tokenLocks.get(token) === tracked) tokenLocks.delete(token);
+  });
+  tokenLocks.set(token, tracked);
+  return tracked;
+}
+
+function writeMetaAtomic(token, m) {
+  const tmp = metaPath(token) + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(m, null, 2), 'utf8');
+  fs.renameSync(tmp, metaPath(token));
+}
+
 function readMeta(token) {
   try {
     const m = JSON.parse(fs.readFileSync(metaPath(token), 'utf8'));
@@ -55,23 +72,36 @@ function readMeta(token) {
 }
 
 function alive(m) {
-  return m && Date.now() < Number(m.expiresAt || 0) && fs.existsSync(m.file);
+  try {
+    return Boolean(m && Date.now() < Number(m.expiresAt || 0) && fs.existsSync(m.file));
+  } catch {
+    return false;
+  }
 }
 
 function purge(m) {
-  try { if (m && m.file) fs.unlinkSync(m.file); } catch (e) {}
+  try { if (m && m.file && m.file !== metaPath(m.token)) fs.unlinkSync(m.file); } catch (e) {}
   try { if (m && m.token) fs.unlinkSync(metaPath(m.token)); } catch (e) {}
 }
 
 function sweep() {
   let active = 0;
   let entries = [];
-  try { entries = fs.readdirSync(ROOT); } catch (e) { return; }
+  try { entries = fs.readdirSync(ROOT); } catch (e) { return 0; }
+  const now = Date.now();
   for (const name of entries) {
-    if (!name.endsWith('.json')) continue;
+    if (!name.endsWith('.json') || name.includes('.tmp.')) continue;
     const token = name.slice(0, -5);
     const m = readMeta(token);
-    if (!m) { try { fs.unlinkSync(metaPath(token)); } catch (e) {} continue; }
+    if (!m) {
+      // 刚创建 <5s 的文件可能是并发写入中，避免误删
+      try {
+        const st = fs.statSync(metaPath(token));
+        if (now - st.mtimeMs < 5000) continue;
+        fs.unlinkSync(metaPath(token));
+      } catch (e) {}
+      continue;
+    }
     if (alive(m)) { active++; continue; }
     purge(m);
   }
@@ -276,27 +306,39 @@ const server = http.createServer((req, res) => {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ ok: false, error: '请输入访问密码' }));
         }
-        execFile(PYTHON_BIN, [CORE_PY, 'vault_get', '--key', m.vaultKey, '--passphrase', pass, '--raw'], {
-          cwd: OPENMEM_DIR, windowsHide: true, timeout: 15000, env: { ...process.env, PYTHONUTF8: '1' }
-        }, (err, stdout) => {
-          let parsed = null;
-          try { parsed = JSON.parse(stdout || '{}'); } catch {}
-          if (!err && parsed && parsed.ok && typeof parsed.secret === 'string') {
-            purge(m);
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
-            return res.end(JSON.stringify({ ok: true, content: parsed.secret }));
-          }
-          const left = Math.max(0, Number(m.triesLeft || 5) - 1);
-          if (left <= 0) {
-            purge(m);
+        withTokenLock(token, () => new Promise(resolve => {
+          const curM = readMeta(token);
+          if (!alive(curM)) {
+            if (curM) purge(curM);
             res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
-            return res.end(JSON.stringify({ ok: false, error: '密码连续错误次数过多，链接已自动销毁' }));
+            res.end(JSON.stringify({ ok: false, error: '该链接已销毁或已过期' }));
+            return resolve();
           }
-          m.triesLeft = left;
-          try { fs.writeFileSync(metaPath(token), JSON.stringify(m, null, 2), 'utf8'); } catch {}
-          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ ok: false, error: `访问密码错误（还可尝试 ${left} 次）` }));
-        });
+          execFile(PYTHON_BIN, [CORE_PY, 'vault_get', '--key', curM.vaultKey, '--passphrase', pass, '--raw'], {
+            cwd: OPENMEM_DIR, windowsHide: true, timeout: 15000, env: { ...process.env, PYTHONUTF8: '1' }
+          }, (err, stdout) => {
+            let parsed = null;
+            try { parsed = JSON.parse(stdout || '{}'); } catch {}
+            if (!err && parsed && parsed.ok && typeof parsed.secret === 'string') {
+              purge(curM);
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+              res.end(JSON.stringify({ ok: true, content: parsed.secret }));
+              return resolve();
+            }
+            const left = Math.max(0, Number(curM.triesLeft || 5) - 1);
+            if (left <= 0) {
+              purge(curM);
+              res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '密码连续错误次数过多，链接已自动销毁' }));
+              return resolve();
+            }
+            curM.triesLeft = left;
+            try { writeMetaAtomic(token, curM); } catch {}
+            res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: `访问密码错误（还可尝试 ${left} 次）` }));
+            return resolve();
+          });
+        }));
       });
       return;
     }
@@ -311,11 +353,24 @@ const server = http.createServer((req, res) => {
 
   if (m.burnAfterRead) {
     if (req.method === 'POST' && action === 'burn') {
-      let content = '';
-      try { content = fs.readFileSync(m.file, 'utf8'); } catch {}
-      purge(m);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
-      return res.end(JSON.stringify({ ok: true, content }));
+      withTokenLock(token, () => {
+        const curM = readMeta(token);
+        if (!alive(curM)) {
+          if (curM) purge(curM);
+          res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: false, error: '该链接已销毁或已过期' }));
+        }
+        let content = '';
+        try { content = fs.readFileSync(curM.file, 'utf8'); } catch {
+          purge(curM);
+          res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: false, error: '该链接已销毁或已过期' }));
+        }
+        purge(curM);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+        return res.end(JSON.stringify({ ok: true, content }));
+      });
+      return;
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && !action) {
       const html = burnPageHtml(m, token);
@@ -343,7 +398,13 @@ const server = http.createServer((req, res) => {
 
   const ext = path.extname(m.file).toLowerCase();
   const type = MIME[ext] || 'application/octet-stream';
-  const stat = fs.statSync(m.file);
+  let stat;
+  try {
+    stat = fs.statSync(m.file);
+  } catch (e) {
+    purge(m);
+    return gone(res);
+  }
   const disposition = (action === 'dl' ? 'attachment' : 'inline') + '; filename*=UTF-8\'\'' + encodeURIComponent(m.name || 'file');
 
   const headers = {
@@ -353,6 +414,15 @@ const server = http.createServer((req, res) => {
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'X-Robots-Tag': 'noindex'
+  };
+
+  const pipeSafe = (opts) => {
+    const stream = fs.createReadStream(m.file, opts);
+    stream.on('error', () => {
+      if (!res.headersSent) gone(res);
+      else res.destroy();
+    });
+    stream.pipe(res);
   };
 
   const range = req.headers.range;
@@ -369,7 +439,7 @@ const server = http.createServer((req, res) => {
           'Accept-Ranges': 'bytes'
         }));
         if (req.method === 'HEAD') return res.end();
-        return fs.createReadStream(m.file, { start, end }).pipe(res);
+        return pipeSafe({ start, end });
       }
     }
   }
@@ -377,7 +447,7 @@ const server = http.createServer((req, res) => {
   headers['Accept-Ranges'] = 'bytes';
   res.writeHead(200, headers);
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(m.file).pipe(res);
+  pipeSafe();
 });
 
 server.listen(PORT, HOST, () => {

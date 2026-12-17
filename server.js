@@ -87,10 +87,11 @@ function runPy(scriptPath, subArgs, timeout = 120000) {
     // 必须 setEncoding('utf8') 后拼：直接 += Buffer 会按块各自解码，
     // 多字节 UTF-8 跨块时被截成 U+FFFD，长中文结果静默损坏。
     let stdout = '', stderr = '';
+    const MAX_OUT = 2 * 1024 * 1024;
     proc.stdout.setEncoding('utf8');
     proc.stderr.setEncoding('utf8');
-    proc.stdout.on('data', d => { stdout += d; });
-    proc.stderr.on('data', d => { stderr += d; });
+    proc.stdout.on('data', d => { if (stdout.length < MAX_OUT) stdout += d; });
+    proc.stderr.on('data', d => { if (stderr.length < 65536) stderr += d; });
     proc.on('close', code => {
       if (code === 0) resolve(stdout);
       else reject(new Error(stdout.trim() || stderr.trim() || `script exit ${code}`));
@@ -1240,26 +1241,47 @@ function startMailIdleWatcher() {
   if (!existsSync(MAIL_IDLE_SCRIPT)) return;
   let child = null;
   let stopping = false;
+  let backoffMs = 5000;
+  let restartTimer = null;
+
+  const scheduleRestart = (reason) => {
+    if (stopping || restartTimer) return;
+    console.error(`[openmem] mail-idle ${reason}，${Math.round(backoffMs / 1000)}s 后重启`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      launch();
+    }, backoffMs);
+    backoffMs = Math.min(backoffMs * 2, 60000);
+  };
+
   const launch = () => {
     if (stopping) return;
-    child = spawn(PYTHON, [MAIL_IDLE_SCRIPT], {
-      cwd: __dirname,
-      windowsHide: true,
-      env: { ...process.env, PYTHONUTF8: '1' }
-    });
+    const startedAt = Date.now();
+    try {
+      child = spawn(PYTHON, [MAIL_IDLE_SCRIPT], {
+        cwd: __dirname,
+        windowsHide: true,
+        env: { ...process.env, PYTHONUTF8: '1' }
+      });
+    } catch (e) {
+      scheduleRestart(`spawn异常(${e.message})`);
+      return;
+    }
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', d => process.stderr.write(d));
     child.stderr.on('data', d => process.stderr.write(d));
+    child.on('error', err => {
+      scheduleRestart(`进程错误(${err.message})`);
+    });
     child.on('exit', code => {
-      if (!stopping) {
-        console.error(`[openmem] mail-idle 退出(${code})，5s 后重启`);
-        setTimeout(launch, 5000);
-      }
+      if (Date.now() - startedAt > 30000) backoffMs = 5000;
+      scheduleRestart(`退出(${code})`);
     });
   };
   const cleanup = () => {
     stopping = true;
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     if (child && !child.killed) {
       try { child.kill(); } catch {}
     }
@@ -1292,25 +1314,26 @@ async function main() {
     }, 10 * 60 * 1000);
 
     const httpServer = createServer(async (req, res) => {
-      if (req.headers.host) lastRequestHost = req.headers.host;
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS, DELETE');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, MCP-Protocol-Version');
-      if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
-      // 内置媒体库：/media/* 与 /mcp 同端口同进程（2026-11-30）
-      if (req.url === '/media' || req.url.startsWith('/media/') || req.url.startsWith('/media?')) {
-        const u = new URL(req.url, 'http://localhost');
-        try { await handleMedia(req, res, u); }
-        catch (e) {
-          console.error('[media] 处理失败', e);
-          try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: e.message })); } catch {}
+      try {
+        if (req.headers.host) lastRequestHost = req.headers.host;
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS, DELETE');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, MCP-Protocol-Version');
+        if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+        // 内置媒体库：/media/* 与 /mcp 同端口同进程（2026-11-30）
+        if (req.url === '/media' || req.url.startsWith('/media/') || req.url.startsWith('/media?')) {
+          const u = new URL(req.url, 'http://localhost');
+          try { await handleMedia(req, res, u); }
+          catch (e) {
+            console.error('[media] 处理失败', e);
+            try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: e.message })); } catch {}
+          }
+          return;
         }
-        return;
-      }
-      if (req.url !== '/mcp' && !req.url.startsWith('/mcp/')) {
-        res.writeHead(404, { 'Content-Type': 'text/plain' });
-        res.end('Not Found. Use POST /mcp or /media/*'); return;
-      }
+        if (req.url !== '/mcp' && !req.url.startsWith('/mcp/')) {
+          res.writeHead(404, { 'Content-Type': 'text/plain' });
+          res.end('Not Found. Use POST /mcp or /media/*'); return;
+        }
 
       const sid = req.headers['mcp-session-id'];
       console.error(`[http] ${req.method} sid=${sid || '-'} url=${req.url}`);
@@ -1399,6 +1422,12 @@ async function main() {
 
       patchAcceptHeader(req);
       await transport.handleRequest(req, res, parsedBody);
+      } catch (e) {
+        console.error('[http] 未捕获异常:', e);
+        if (!res.headersSent) {
+          try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: 'internal error' })); } catch {}
+        }
+      }
     });
 
     // 读取客户端原始 Accept（patchAcceptHeader 改写 headers 前先取）

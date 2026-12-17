@@ -1248,6 +1248,7 @@ def cmd_search(a):
                 SELECT title, url, note, aliases, tags,
                        CASE WHEN embedding_v IS NOT NULL THEN 1.0 - (embedding_v <=> %s::vector) ELSE 0.0 END AS sim
                 FROM bookmarks
+                ORDER BY updated_at DESC LIMIT 200
             """, (q_vec_str,))
             bm_scored = []
             for title, url, note, aliases, tags, sim in cur.fetchall():
@@ -1261,7 +1262,7 @@ def cmd_search(a):
             bookmark_hits = [x[1] for x in bm_scored[:3]]
 
         if has_vt and terms:
-            cur.execute("SELECT key, note FROM vault_secrets")
+            cur.execute("SELECT key, note FROM vault_secrets ORDER BY updated_at DESC LIMIT 200")
             for vkey, vnote in cur.fetchall():
                 hay = f"{vkey or ''} {vnote or ''}".lower()
                 if any(t in hay for t in terms):
@@ -1554,9 +1555,19 @@ def cmd_bookmark_delete(a):
     cur.execute(_BOOKMARK_DDL)
     if ident.startswith("http://") or ident.startswith("https://"):
         cur.execute("DELETE FROM bookmarks WHERE url=%s RETURNING id, title, url", (ident,))
+        r = cur.fetchone()
     else:
-        cur.execute("DELETE FROM bookmarks WHERE id::text LIKE %s RETURNING id, title, url", (ident + "%",))
-    r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
+        cur.execute("SELECT id, title, url FROM bookmarks WHERE id::text LIKE %s", (ident + "%",))
+        cands = cur.fetchall()
+        if len(cands) > 1:
+            cur.close(); conn.close()
+            out({"ok": False, "error": f"短前缀匹配到 {len(cands)} 条书签，请提供更长前缀防误删"}); return
+        if not cands:
+            r = None
+        else:
+            cur.execute("DELETE FROM bookmarks WHERE id=%s RETURNING id, title, url", (cands[0][0],))
+            r = cur.fetchone()
+    conn.commit(); cur.close(); conn.close()
     if not r:
         out({"ok": False, "error": f"未找到匹配书签: {ident}"}); return
     out({"ok": True, "deleted": {"id": str(r[0]), "title": r[1], "url": r[2]}})
@@ -1678,8 +1689,10 @@ def cmd_vault_get(a):
             "vaultKey": r[0],
             "triesLeft": 5,
         }
-        with open(meta_path, "w", encoding="utf-8") as f:
+        meta_tmp = meta_path + f".tmp.{os.getpid()}"
+        with open(meta_tmp, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(meta_tmp, meta_path)
         out({
             "ok": True,
             "key": r[0],
@@ -1722,8 +1735,10 @@ def cmd_vault_get(a):
         "expiresAt": int(exp_dt.timestamp() * 1000),
         "burnAfterRead": True,
     }
-    with open(meta_path, "w", encoding="utf-8") as f:
+    meta_tmp = meta_path + f".tmp.{os.getpid()}"
+    with open(meta_tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.replace(meta_tmp, meta_path)
 
     out({
         "ok": True,
