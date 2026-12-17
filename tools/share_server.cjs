@@ -247,7 +247,7 @@ function pageHtml(m, token) {
   } else if (isPdf) {
     body = '<iframe src="' + raw + '#view=FitH" style="width:100%;height:calc(100vh - 132px);border:0"></iframe>';
   } else if (isHtml) {
-    body = '<iframe sandbox="allow-same-origin allow-scripts allow-popups" src="' + raw + '" style="width:100%;height:calc(100vh - 64px);border:0;background:#0f1117"></iframe>';
+    body = '<iframe sandbox="allow-same-origin allow-scripts allow-popups allow-popups-to-escape-sandbox" src="' + raw + '" style="width:100%;height:calc(100vh - 64px);border:0;background:#0f1117"></iframe>';
   } else if (isTxt) {
     body = '<iframe src="' + raw + '" style="width:100%;height:calc(100vh - 64px);border:0;background:#ffffff"></iframe>';
   } else if (isImg) {
