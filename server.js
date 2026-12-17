@@ -73,11 +73,15 @@ async function readBodyText(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function runCore(subArgs, timeout = 120000) {
+const MAIL_SCRIPT = join(__dirname, '..', 'scripts', 'mail_check.py');
+const MAIL_IDLE_SCRIPT = join(__dirname, '..', 'scripts', 'mail_idle_watcher.py');
+
+function runPy(scriptPath, subArgs, timeout = 120000) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(PYTHON, [CORE, ...subArgs], {
+    const proc = spawn(PYTHON, [scriptPath, ...subArgs], {
       cwd: __dirname,
       timeout,
+      windowsHide: true,
       env: { ...process.env, PYTHONUTF8: '1' }
     });
     // 必须 setEncoding('utf8') 后拼：直接 += Buffer 会按块各自解码，
@@ -89,10 +93,18 @@ function runCore(subArgs, timeout = 120000) {
     proc.stderr.on('data', d => { stderr += d; });
     proc.on('close', code => {
       if (code === 0) resolve(stdout);
-      else reject(new Error(stderr.trim() || `mem_core exit ${code}`));
+      else reject(new Error(stdout.trim() || stderr.trim() || `script exit ${code}`));
     });
     proc.on('error', reject);
   });
+}
+
+function runCore(subArgs, timeout = 120000) {
+  return runPy(CORE, subArgs, timeout);
+}
+
+function runMail(subArgs, timeout = 45000) {
+  return runPy(MAIL_SCRIPT, subArgs, timeout);
 }
 
 function parseCore(raw) {
@@ -317,6 +329,147 @@ function createOpenmemServer() {
         if (p.dry) a.push('--dry');
         return J(parseCore(await runCore(a, 90000)));
       } catch (e) { return T(`扫描失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_vault_set', '【保密柜·存入】使用访问密码（scrypt + AES-256-GCM）加密保存高敏私密内容（如备用验证码/恢复码）到独立 vault_secrets 表，不进普通记忆池也不参与检索。口令本身不落盘。',
+    {
+      key: z.string().min(1).max(120).describe('条目键名（如 google_backup_codes_cmychzi）'),
+      secret: z.string().min(1).max(20000).describe('要加密保存的私密内容'),
+      passphrase: z.string().min(1).max(200).describe('访问密码（每次取回必须提供相同密码）'),
+      note: z.string().max(300).optional().describe('纯说明备注（非敏感信息，mh_vault_list 可见）'),
+      created_by: z.string().max(100).optional().describe('写入的 agent 名')
+    },
+    async (p) => {
+      try {
+        const a = ['vault_set', '--key', p.key, '--secret', p.secret, '--passphrase', p.passphrase,
+          '--created_by', p.created_by || 'unknown-agent'];
+        if (p.note) a.push('--note', p.note);
+        return J(parseCore(await runCore(a, 60000)));
+      } catch (e) { return T(`存入保密柜失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_vault_get', '【保密柜·取回】必须先向老大索要访问密码并拿到口令后再调用本工具解密返回内容；口令错误会直接拒绝并返回失败。',
+    {
+      key: z.string().min(1).max(120).describe('条目键名'),
+      passphrase: z.string().min(1).max(200).describe('老大提供的访问密码')
+    },
+    async (p) => {
+      try {
+        return J(parseCore(await runCore(['vault_get', '--key', p.key, '--passphrase', p.passphrase], 60000)));
+      } catch (e) { return T(`读取保密柜失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_vault_list', '【保密柜·目录】列出保密柜中所有条目的键名（key）和备注（note），绝不返回任何密文或明文内容。当不确定条目 key 名时先用它查。',
+    {},
+    async () => {
+      try {
+        return J(parseCore(await runCore(['vault_list'], 60000)));
+      } catch (e) { return T(`列出保密柜失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_vault_delete', '【保密柜·删除】校验访问密码后物理删除指定保密柜条目。',
+    {
+      key: z.string().min(1).max(120).describe('条目键名'),
+      passphrase: z.string().min(1).max(200).describe('访问密码')
+    },
+    async (p) => {
+      try {
+        return J(parseCore(await runCore(['vault_delete', '--key', p.key, '--passphrase', p.passphrase], 60000)));
+      } catch (e) { return T(`删除保密柜条目失败: ${e.message}`, true); }
+    });
+
+  const MAIL_ACCOUNTS = z.enum(['oadank', 'cmychzi', 'ochdank', 'qq'])
+    .describe('邮箱别名：oadank(oadank@gmail.com) / cmychzi(cmychzi@gmail.com) / ochdank(ochdank@gmail.com) / qq(oadank@qq.com)');
+
+  s.tool('mh_mail_status', '【邮箱·状态】检查 4 个绑定邮箱（oadank / cmychzi / ochdank / qq）的授权码配置与 IMAP 连通性。',
+    {
+      passphrase: z.string().max(200).optional().describe('可选：若授权码存在 openmem 保密柜中，传入老大提供的访问密码')
+    },
+    async (p) => {
+      try {
+        const a = [];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        a.push('status');
+        return J(parseCore(await runMail(a, 45000)));
+      } catch (e) { return T(`查邮箱状态失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_mail_list', '【邮箱·收件箱】只读列出指定邮箱收件箱最近 N 封邮件的 uid、时间、发件人、主题（不改未读状态）。',
+    {
+      account: MAIL_ACCOUNTS,
+      limit: z.number().int().min(1).max(50).default(10).describe('返回条数，默认 10'),
+      passphrase: z.string().max(200).optional().describe('可选：若授权码存在 openmem 保密柜中，传入访问密码')
+    },
+    async (p) => {
+      try {
+        const a = [];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        a.push('list', '--account', p.account, '--limit', String(p.limit || 10));
+        return J(parseCore(await runMail(a, 45000)));
+      } catch (e) { return T(`列邮件失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_mail_search', '【邮箱·搜索】在指定邮箱收件箱按关键词搜索邮件（如 Google、验证码、工单号）。纯只读。',
+    {
+      account: MAIL_ACCOUNTS,
+      query: z.string().min(1).max(200).describe('搜索关键词'),
+      limit: z.number().int().min(1).max(50).default(10).describe('返回条数，默认 10'),
+      passphrase: z.string().max(200).optional().describe('可选：若授权码存在 openmem 保密柜中，传入访问密码')
+    },
+    async (p) => {
+      try {
+        const a = [];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        a.push('search', '--account', p.account, '--query', p.query, '--limit', String(p.limit || 10));
+        return J(parseCore(await runMail(a, 45000)));
+      } catch (e) { return T(`搜邮件失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_mail_read', '【邮箱·读正文】按 uid 只读获取指定邮件的正文纯文本（自动解 HTML/编码）。',
+    {
+      account: MAIL_ACCOUNTS,
+      uid: z.string().min(1).max(64).describe('邮件 UID（由 mh_mail_list 或 mh_mail_search 返回）'),
+      passphrase: z.string().max(200).optional().describe('可选：若授权码存在 openmem 保密柜中，传入访问密码')
+    },
+    async (p) => {
+      try {
+        const a = [];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        a.push('read', '--account', p.account, '--uid', String(p.uid));
+        return J(parseCore(await runMail(a, 45000)));
+      } catch (e) { return T(`读邮件失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_mail_send', '【邮箱·发信】通过指定绑定邮箱（oadank / cmychzi / ochdank / qq）发送邮件。⚠️ 安全铁律：除老大在当前对话明确指令外，发信前必须先向老大确认发件账号、收件人和正文内容。',
+    {
+      account: MAIL_ACCOUNTS,
+      to: z.string().min(3).max(200).describe('收件人邮箱地址，或直接填别名（oadank / cmychzi / ochdank / qq）'),
+      subject: z.string().min(1).max(300).describe('邮件主题'),
+      body: z.string().min(1).max(20000).describe('邮件正文（纯文本）'),
+      passphrase: z.string().max(200).optional().describe('可选：若授权码存在 openmem 保密柜中，传入访问密码')
+    },
+    async (p) => {
+      try {
+        const a = [];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        a.push('send', '--account', p.account, '--to', p.to, '--subject', p.subject, '--body', p.body);
+        return J(parseCore(await runMail(a, 45000)));
+      } catch (e) { return T(`发送邮件失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_mail_delete', '🔴【邮箱·删信】从指定邮箱收件箱删除指定 UID 的邮件（EXPUNGE 移出收件箱）。⚠️ 高危操作：调用前必须经老大明确确认或指明要删的邮件 UID。',
+    {
+      account: MAIL_ACCOUNTS,
+      uid: z.string().min(1).max(64).describe('要删除的邮件 UID'),
+      passphrase: z.string().max(200).optional().describe('可选：若授权码存在 openmem 保密柜中，传入访问密码')
+    },
+    async (p) => {
+      try {
+        const a = [];
+        if (p.passphrase) a.push('--passphrase', p.passphrase);
+        a.push('delete', '--account', p.account, '--uid', String(p.uid));
+        return J(parseCore(await runMail(a, 45000)));
+      } catch (e) { return T(`删除邮件失败: ${e.message}`, true); }
     });
 
   s.tool('mh_dupcheck', '【存量重复体检 · 2026-09-25 加】把全库两两比一遍，列出相似度 ≥min 的**条目对**。写入闸门只管新写入，库里已经堆下的重复只能靠它扫。返回每对含双方 id/首行/分数/tier：tier=hard(≥0.88) 基本是同一件事的第二份 → 合并；tier=ask(≥0.855) 必须 mh_get 把两条原文都读完再判；tier=note 只表示"该看一眼"。🔴 铁律：**分数不配当结论** —— 实测 0.9889 的两条可以是两个不同服务的台账（同模板不同实体），0.82 的两条可以是同一件事的两份。判同判异只能读原文。台账族（source=agent-matrix 的 services/capabilities）已自动豁免，不会再来烦你。',
@@ -1029,10 +1182,45 @@ function startToolRefresher() {
     return json({ ok: false, error: 'unknown media endpoint' }, 404);
   }
 
+function startMailIdleWatcher() {
+  if (!existsSync(MAIL_IDLE_SCRIPT)) return;
+  let child = null;
+  let stopping = false;
+  const launch = () => {
+    if (stopping) return;
+    child = spawn(PYTHON, [MAIL_IDLE_SCRIPT], {
+      cwd: __dirname,
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1' }
+    });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', d => process.stderr.write(d));
+    child.stderr.on('data', d => process.stderr.write(d));
+    child.on('exit', code => {
+      if (!stopping) {
+        console.error(`[openmem] mail-idle 退出(${code})，5s 后重启`);
+        setTimeout(launch, 5000);
+      }
+    });
+  };
+  const cleanup = () => {
+    stopping = true;
+    if (child && !child.killed) {
+      try { child.kill(); } catch {}
+    }
+  };
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => { cleanup(); process.exit(0); });
+  process.on('SIGTERM', () => { cleanup(); process.exit(0); });
+  launch();
+}
+
 async function main() {
   startToolRefresher();
   startReminderPush();
   if (HTTP_PORT) {
+    startMailIdleWatcher();
     // ===== 有 session 支持（2026-09-30：openclaw 2026.9.7 的 MCP client 要求 initialize 返回
     // Mcp-Session-Id，无状态模式会让它 initialize 永远"未完成"而超时。codex/claude/reasonix
     // 对无状态兼容所以一直没事。改法：带 session id 的请求路由到注册表中的持久实例；不带 id 的

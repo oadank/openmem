@@ -77,6 +77,10 @@
 | 直连 PG 查 uuid 列表 | 写 `::uuid[]` 转型，否则 `uuid = text` 不存在 |
 | 报条数报全量 | 只报有效数（`superseded_by is null`） |
 
+## 保密柜与 4 邮箱收件
+- **保密柜（`mh_vault_*`）**：高敏私密条目（如谷歌备用验证码）存在独立加密表 `vault_secrets`（`scrypt + AES-256-GCM`），不进 `mh_search`。先 `mh_vault_list` 查键名；**老大索要内容时必须先向老大要访问密码，再调 `mh_vault_get(key, passphrase)`**；存入/更新用 `mh_vault_set(key, secret, passphrase, note)`。
+- **4 邮箱收发删（`mh_mail_*`）**：支持 `oadank`（`oadank@gmail.com`）、`cmychzi`（`cmychzi@gmail.com`）、`ochdank`（`ochdank@gmail.com`）、`qq`（`oadank@qq.com`）。查状态 `mh_mail_status`、列收件箱 `mh_mail_list(account)`、搜信 `mh_mail_search(account, query)`、读正文 `mh_mail_read(account, uid)`、发信 `mh_mail_send(account, to, subject, body)`、删信 `mh_mail_delete(account, uid)`。⚠️ **发信与删信前，除老大明确点名指定外，必须先向老大确认目标后再执行**。
+
 ## 铁律
 - 🔴 **凭据不进 openmem**（唯一例外 = `~/.workbuddy/MEMORY.md` 凭据段，老大授权）。
 - 🔴 **正文不进 openmem**：技能正文、代码、文档全文一律只存路径（判据见「技能」节）。

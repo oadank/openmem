@@ -5,7 +5,7 @@ openmem 记忆中枢 Python 内核
 存储: PostgreSQL(openmem库) embedding: 本机BGE:11435  LLM: litellm GwV4F :4000
 所有子命令输出 UTF-8 JSON 到 stdout，错误输出到 stderr 并 exit 1
 """
-import sys, os, json, re, time, hashlib, argparse, glob
+import sys, os, json, re, time, hashlib, base64, argparse, glob
 from datetime import datetime, timezone
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -1346,6 +1346,143 @@ def cmd_service(a):
     res = [{"id": str(r[0]), "content": r[1], "created_at": r[2].isoformat()} for r in rows]
     cur.close(); conn.close()
     out({"ok": True, "name": name, "exact": exact, "count": len(res), "records": res})
+
+
+# ── 保密柜（vault_secrets，2026-12-17 老大要求）─────────────────────────
+# 独立加密存储高敏凭据/备用码：口令通过 scrypt + 随机盐派生 AES-256-GCM 密钥，
+# 数据库只存密文（salt/nonce/ciphertext），口令本身不落盘；传错口令直接验签失败。
+_VAULT_DDL = """
+CREATE TABLE IF NOT EXISTS vault_secrets (
+  key        text PRIMARY KEY,
+  note       text,
+  salt       text NOT NULL,
+  nonce      text NOT NULL,
+  ciphertext text NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+"""
+
+
+def _vault_derive_key(passphrase, salt):
+    """使用 scrypt 从访问口令与随机盐派生 256-bit 加密密钥。"""
+    return hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+
+
+def _vault_decrypt(key_name, passphrase, salt_b64, nonce_b64, ct_b64):
+    """使用 AES-256-GCM 解密保密柜条目，口令错误时抛出异常。"""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt = base64.b64decode(salt_b64)
+    nonce = base64.b64decode(nonce_b64)
+    ct = base64.b64decode(ct_b64)
+    aes = AESGCM(_vault_derive_key(passphrase, salt))
+    return aes.decrypt(nonce, ct, key_name.encode("utf-8")).decode("utf-8")
+
+
+def cmd_vault_set(a):
+    key = (a.key or "").strip()
+    secret = a.secret or ""
+    passphrase = a.passphrase or ""
+    note = (getattr(a, "note", "") or "").strip() or None
+    by = (getattr(a, "created_by", "") or "").strip() or "unknown-agent"
+    if not key:
+        out({"ok": False, "error": "key 必填（如 google_backup_codes_cmychzi）"}); return
+    if not secret:
+        out({"ok": False, "error": "secret 必填（要加密保存的内容）"}); return
+    if not passphrase:
+        out({"ok": False, "error": "passphrase 必填（访问密码）"}); return
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    aes = AESGCM(_vault_derive_key(passphrase, salt))
+    ct = aes.encrypt(nonce, secret.encode("utf-8"), key.encode("utf-8"))
+
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_VAULT_DDL)
+    cur.execute("""
+        INSERT INTO vault_secrets (key, note, salt, nonce, ciphertext, created_by, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, now())
+        ON CONFLICT (key) DO UPDATE SET
+          note = COALESCE(EXCLUDED.note, vault_secrets.note),
+          salt = EXCLUDED.salt,
+          nonce = EXCLUDED.nonce,
+          ciphertext = EXCLUDED.ciphertext,
+          created_by = EXCLUDED.created_by,
+          updated_at = now()
+        RETURNING key, note, created_by, created_at, updated_at
+    """, (
+        key, clean_nul(note),
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(nonce).decode("ascii"),
+        base64.b64encode(ct).decode("ascii"),
+        by,
+    ))
+    r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
+    out({
+        "ok": True, "key": r[0], "note": r[1] or "", "created_by": r[2],
+        "created_at": r[3].isoformat() if r[3] else None,
+        "updated_at": r[4].isoformat() if r[4] else None,
+    })
+
+
+def cmd_vault_get(a):
+    key = (a.key or "").strip()
+    passphrase = a.passphrase or ""
+    if not key:
+        out({"ok": False, "error": "key 必填"}); return
+    if not passphrase:
+        out({"ok": False, "error": "必须提供访问密码（passphrase）"}); return
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_VAULT_DDL)
+    cur.execute("SELECT key, note, salt, nonce, ciphertext, created_by, updated_at FROM vault_secrets WHERE key=%s", (key,))
+    r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
+    if not r:
+        out({"ok": False, "error": f"保密柜中未找到条目: {key}"}); return
+    try:
+        secret = _vault_decrypt(r[0], passphrase, r[2], r[3], r[4])
+    except Exception:
+        out({"ok": False, "error": "访问密码错误，拒绝返回内容"}); return
+    out({
+        "ok": True, "key": r[0], "note": r[1] or "", "secret": secret,
+        "created_by": r[5], "updated_at": r[6].isoformat() if r[6] else None,
+    })
+
+
+def cmd_vault_list(a):
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_VAULT_DDL)
+    cur.execute("SELECT key, note, created_by, created_at, updated_at FROM vault_secrets ORDER BY updated_at DESC")
+    rows = cur.fetchall(); conn.commit(); cur.close(); conn.close()
+    items = [{
+        "key": r[0], "note": r[1] or "", "created_by": r[2],
+        "created_at": r[3].isoformat() if r[3] else None,
+        "updated_at": r[4].isoformat() if r[4] else None,
+    } for r in rows]
+    out({"ok": True, "count": len(items), "items": items})
+
+
+def cmd_vault_delete(a):
+    key = (a.key or "").strip()
+    passphrase = a.passphrase or ""
+    if not key or not passphrase:
+        out({"ok": False, "error": "key 与 passphrase 均必填"}); return
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_VAULT_DDL)
+    cur.execute("SELECT key, salt, nonce, ciphertext FROM vault_secrets WHERE key=%s", (key,))
+    r = cur.fetchone()
+    if not r:
+        conn.commit(); cur.close(); conn.close()
+        out({"ok": False, "error": f"保密柜中未找到条目: {key}"}); return
+    try:
+        _vault_decrypt(r[0], passphrase, r[1], r[2], r[3])
+    except Exception:
+        conn.commit(); cur.close(); conn.close()
+        out({"ok": False, "error": "访问密码错误，拒绝删除"}); return
+    cur.execute("DELETE FROM vault_secrets WHERE key=%s", (key,))
+    conn.commit(); cur.close(); conn.close()
+    out({"ok": True, "deleted": key})
 
 
 # ── 提醒（reminders，2026-11-16 老大要求）─────────────────────────────
@@ -3320,6 +3457,27 @@ def main():
     rdl.set_defaults(func=cmd_reminder_delete)
 
     sub.add_parser("reminder_digest", help="打印「到期提醒」成品答案（实时扫库）").set_defaults(func=cmd_reminder_digest)
+
+    # ── 保密柜（2026-12-17）────────────────────────────────
+    vset = sub.add_parser("vault_set", help="口令加密保存高敏私密条目")
+    vset.add_argument("--key", required=True)
+    vset.add_argument("--secret", required=True)
+    vset.add_argument("--passphrase", required=True)
+    vset.add_argument("--note", default="")
+    vset.add_argument("--created_by", default="unknown-agent")
+    vset.set_defaults(func=cmd_vault_set)
+
+    vget = sub.add_parser("vault_get", help="凭访问密码解密读取保密柜条目")
+    vget.add_argument("--key", required=True)
+    vget.add_argument("--passphrase", required=True)
+    vget.set_defaults(func=cmd_vault_get)
+
+    sub.add_parser("vault_list", help="列出保密柜条目名称与备注（不暴露内容）").set_defaults(func=cmd_vault_list)
+
+    vdel = sub.add_parser("vault_delete", help="凭访问密码删除保密柜条目")
+    vdel.add_argument("--key", required=True)
+    vdel.add_argument("--passphrase", required=True)
+    vdel.set_defaults(func=cmd_vault_delete)
 
     si = sub.add_parser("skills_index", help="打印技能库总表（实时拼，等同 mh_tool 的「技能库总表」）")
     si.set_defaults(func=lambda a: out({"ok": True, "answer": build_skill_table()}))

@@ -27,8 +27,13 @@ const MIME = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.txt': 'text/plain; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
   '.zip': 'application/zip',
-  '.mp4': 'video/mp4'
+  '.mp4': 'video/mp4',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg'
 };
 
 function metaPath(token) {
@@ -84,11 +89,27 @@ function remainText(ms) {
 function pageHtml(m, token) {
   const ext = path.extname(m.file).toLowerCase();
   const isPdf = ext === '.pdf';
+  const isHtml = ext === '.html' || ext === '.htm';
+  const isTxt = ext === '.txt';
   const isImg = ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext);
+  const isAudio = ['.wav', '.mp3', '.m4a', '.ogg'].includes(ext);
+  const isVideo = ['.mp4'].includes(ext);
   const raw = '/s/' + token + '/v';
   let body;
-  if (isPdf) {
+  if (isAudio) {
+    // 音频直接在页面里给播放器，手机/电脑都能直接点开听
+    body = '<div style="padding:24px 16px;text-align:center">'
+      + '<audio controls preload="auto" style="width:min(720px,100%)" src="' + raw + '"></audio>'
+      + '<p style="color:#8b93a7;font-size:12px;margin-top:14px">如果播放器不出现，点右上「新窗口打开」或「下载原件」</p>'
+      + '</div>';
+  } else if (isVideo) {
+    body = '<div style="text-align:center"><video controls preload="metadata" style="max-width:100%;max-height:calc(100vh - 132px)" src="' + raw + '"></video></div>';
+  } else if (isPdf) {
     body = '<iframe src="' + raw + '#view=FitH" style="width:100%;height:calc(100vh - 132px);border:0"></iframe>';
+  } else if (isHtml) {
+    body = '<iframe sandbox="allow-same-origin allow-scripts allow-popups" src="' + raw + '" style="width:100%;height:calc(100vh - 64px);border:0;background:#0f1117"></iframe>';
+  } else if (isTxt) {
+    body = '<iframe src="' + raw + '" style="width:100%;height:calc(100vh - 64px);border:0;background:#ffffff"></iframe>';
   } else if (isImg) {
     body = '<div style="text-align:center"><img src="' + raw + '" style="max-width:100%;max-height:calc(100vh - 132px)"></div>';
   } else {

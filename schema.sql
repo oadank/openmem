@@ -93,3 +93,15 @@ CREATE TABLE IF NOT EXISTS reminder_notices (
   created_at  timestamptz DEFAULT now(),
   UNIQUE(reminder_id, channel, notice_date)
 );
+
+-- 保密柜（2026-12-17）：口令加密存储高敏私密条目，不进记忆池、不参与检索
+CREATE TABLE IF NOT EXISTS vault_secrets (
+  key        text PRIMARY KEY,
+  note       text,
+  salt       text NOT NULL,
+  nonce      text NOT NULL,
+  ciphertext text NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
