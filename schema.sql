@@ -105,3 +105,17 @@ CREATE TABLE IF NOT EXISTS vault_secrets (
   created_at timestamptz DEFAULT now(),
   updated_at timestamptz DEFAULT now()
 );
+
+-- 书签表（2026-12-17）：结构化常用链接收藏，支持标题/别名/备注/标签/向量混合检索
+CREATE TABLE IF NOT EXISTS bookmarks (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  title       text NOT NULL,
+  url         text NOT NULL UNIQUE,
+  aliases     text[] DEFAULT '{}',
+  tags        text[] DEFAULT '{}',
+  note        text,
+  embedding_v vector(512),
+  created_by  text NOT NULL DEFAULT 'unknown-agent',
+  created_at  timestamptz DEFAULT now(),
+  updated_at  timestamptz DEFAULT now()
+);

@@ -78,8 +78,9 @@
 | 报条数报全量 | 只报有效数（`superseded_by is null`） |
 
 ## 保密柜与 4 邮箱收件
-- **保密柜（`mh_vault_*`）**：高敏私密条目（如谷歌备用验证码）存在独立加密表 `vault_secrets`（`scrypt + AES-256-GCM`），不进 `mh_search`。先 `mh_vault_list` 查键名；**老大索要内容时必须先向老大要访问密码，再调 `mh_vault_get(key, passphrase)`**；存入/更新用 `mh_vault_set(key, secret, passphrase, note)`。
+- **保密柜（`mh_vault_*`）**：高敏私密条目（各系统/网站账号密码 `account_*`、谷歌备用验证码等）存在独立加密表 `vault_secrets`（`scrypt + AES-256-GCM`），不进 `mh_search`。查任何账号密码或备用码前，先 `mh_vault_list` 找对应 `key`，**必须先向老大要访问密码，再调 `mh_vault_get(key, passphrase)`**；存入/更新用 `mh_vault_set(key, secret, passphrase, note)`。
 - **4 邮箱收发删（`mh_mail_*`）**：支持 `oadank`（`oadank@gmail.com`）、`cmychzi`（`cmychzi@gmail.com`）、`ochdank`（`ochdank@gmail.com`）、`qq`（`oadank@qq.com`）。查状态 `mh_mail_status`、列收件箱 `mh_mail_list(account)`、搜信 `mh_mail_search(account, query)`、读正文 `mh_mail_read(account, uid)`、发信 `mh_mail_send(account, to, subject, body)`、删信 `mh_mail_delete(account, uid)`。⚠️ **发信与删信前，除老大明确点名指定外，必须先向老大确认目标后再执行**。
+- **书签收藏（`mh_bookmark_*`）**：常用网盘/文档/方案链接存在独立 `bookmarks` 表（免闸门）。收藏用 `mh_bookmark_add(title, url, aliases, tags, note)`；找链接先调 `mh_bookmark_search(query)`（支持标题、别名、标签与 BGE 语义混合秒搜）；列目录 `mh_bookmark_list`、删条目 `mh_bookmark_delete`。
 
 ## 铁律
 - 🔴 **凭据不进 openmem**（唯一例外 = `~/.workbuddy/MEMORY.md` 凭据段，老大授权）。

@@ -1348,6 +1348,171 @@ def cmd_service(a):
     out({"ok": True, "name": name, "exact": exact, "count": len(res), "records": res})
 
 
+# ── 书签（bookmarks，2026-12-17 老大要求）─────────────────────────────
+# 结构化链接收藏：独立于记忆池（免闸门），支持标题/别名/标签/备注关键词 + BGE 向量混合检索。
+_BOOKMARK_DDL = """
+CREATE TABLE IF NOT EXISTS bookmarks (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  title       text NOT NULL,
+  url         text NOT NULL UNIQUE,
+  aliases     text[] DEFAULT '{}',
+  tags        text[] DEFAULT '{}',
+  note        text,
+  embedding_v vector(512),
+  created_by  text NOT NULL DEFAULT 'unknown-agent',
+  created_at  timestamptz DEFAULT now(),
+  updated_at  timestamptz DEFAULT now()
+);
+"""
+
+
+def _split_csv_list(raw):
+    if not raw:
+        return []
+    parts = [x.strip() for x in re.split(r"[,，;\n]+", str(raw)) if x.strip()]
+    return list(dict.fromkeys(parts))
+
+
+def _bm_row_dict(r, score=None):
+    d = {
+        "id": str(r[0]),
+        "title": r[1],
+        "url": r[2],
+        "aliases": list(r[3] or []),
+        "tags": list(r[4] or []),
+        "note": r[5] or "",
+        "created_by": r[6],
+        "created_at": r[7].isoformat() if r[7] else None,
+        "updated_at": r[8].isoformat() if r[8] else None,
+    }
+    if score is not None:
+        d["score"] = round(float(score), 4)
+    return d
+
+
+def cmd_bookmark_add(a):
+    title = (a.title or "").strip()
+    url = (a.url or "").strip()
+    if not title or not url:
+        out({"ok": False, "error": "title 与 url 均必填"}); return
+    aliases = _split_csv_list(getattr(a, "aliases", ""))
+    tags = _split_csv_list(getattr(a, "tags", ""))
+    note = (getattr(a, "note", "") or "").strip() or None
+    by = (getattr(a, "created_by", "") or "").strip() or "unknown-agent"
+
+    vec_str = None
+    try:
+        emb_text = " ".join([title] + aliases + tags + ([note] if note else []))
+        vec = emb([emb_text], retries=1)[0]
+        vec_str = "[" + ",".join(repr(float(x)) for x in vec) + "]"
+    except Exception:
+        vec_str = None
+
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_BOOKMARK_DDL)
+    cur.execute("""
+        INSERT INTO bookmarks (title, url, aliases, tags, note, embedding_v, created_by, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s::vector, %s, now())
+        ON CONFLICT (url) DO UPDATE SET
+          title = EXCLUDED.title,
+          aliases = CASE WHEN cardinality(EXCLUDED.aliases) > 0 THEN EXCLUDED.aliases ELSE bookmarks.aliases END,
+          tags = CASE WHEN cardinality(EXCLUDED.tags) > 0 THEN EXCLUDED.tags ELSE bookmarks.tags END,
+          note = COALESCE(EXCLUDED.note, bookmarks.note),
+          embedding_v = COALESCE(EXCLUDED.embedding_v, bookmarks.embedding_v),
+          created_by = EXCLUDED.created_by,
+          updated_at = now()
+        RETURNING id, title, url, aliases, tags, note, created_by, created_at, updated_at
+    """, (clean_nul(title), clean_nul(url), aliases, tags, clean_nul(note), vec_str, by))
+    r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
+    out({"ok": True, "bookmark": _bm_row_dict(r)})
+
+
+def cmd_bookmark_search(a):
+    q = (a.query or "").strip()
+    top_k = max(1, min(50, int(getattr(a, "top_k", 10) or 10)))
+    if not q:
+        out({"ok": False, "error": "query 必填"}); return
+
+    q_vec_str = None
+    try:
+        qv = emb([q], retries=1)[0]
+        q_vec_str = "[" + ",".join(repr(float(x)) for x in qv) + "]"
+    except Exception:
+        q_vec_str = None
+
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_BOOKMARK_DDL)
+    if q_vec_str:
+        cur.execute("""
+            SELECT id, title, url, aliases, tags, note, created_by, created_at, updated_at,
+                   CASE WHEN embedding_v IS NOT NULL THEN 1.0 - (embedding_v <=> %s::vector) ELSE 0.0 END AS sim
+            FROM bookmarks
+        """, (q_vec_str,))
+    else:
+        cur.execute("""
+            SELECT id, title, url, aliases, tags, note, created_by, created_at, updated_at, 0.0 AS sim
+            FROM bookmarks
+        """)
+    rows = cur.fetchall(); conn.commit(); cur.close(); conn.close()
+
+    q_lower = q.lower()
+    terms = [t for t in re.split(r"[\s,，;/|]+", q_lower) if t]
+    scored = []
+    for r in rows:
+        haystack = " ".join([
+            r[1] or "",
+            " ".join(r[3] or []),
+            " ".join(r[4] or []),
+            r[5] or "",
+            r[2] or "",
+        ]).lower()
+        exact_hit = 1.0 if q_lower in haystack else 0.0
+        term_hits = sum(1 for t in terms if t in haystack) / max(1, len(terms)) if terms else 0.0
+        sem = float(r[9] or 0.0)
+        total = exact_hit * 2.0 + term_hits * 1.0 + sem * 0.8
+        if exact_hit > 0 or term_hits > 0 or sem >= 0.45:
+            scored.append((total, r))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    results = [_bm_row_dict(r, score=sc) for sc, r in scored[:top_k]]
+    out({"ok": True, "query": q, "count": len(results), "results": results})
+
+
+def cmd_bookmark_list(a):
+    tag = (getattr(a, "tag", "") or "").strip()
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_BOOKMARK_DDL)
+    if tag:
+        cur.execute("""
+            SELECT id, title, url, aliases, tags, note, created_by, created_at, updated_at
+            FROM bookmarks WHERE %s = ANY(tags) ORDER BY updated_at DESC
+        """, (tag,))
+    else:
+        cur.execute("""
+            SELECT id, title, url, aliases, tags, note, created_by, created_at, updated_at
+            FROM bookmarks ORDER BY updated_at DESC
+        """)
+    rows = cur.fetchall(); conn.commit(); cur.close(); conn.close()
+    items = [_bm_row_dict(r) for r in rows]
+    out({"ok": True, "count": len(items), "items": items})
+
+
+def cmd_bookmark_delete(a):
+    ident = (a.id or "").strip()
+    if not ident:
+        out({"ok": False, "error": "id 或 url 必填"}); return
+    conn = connect(); cur = conn.cursor()
+    cur.execute(_BOOKMARK_DDL)
+    if ident.startswith("http://") or ident.startswith("https://"):
+        cur.execute("DELETE FROM bookmarks WHERE url=%s RETURNING id, title, url", (ident,))
+    else:
+        cur.execute("DELETE FROM bookmarks WHERE id::text LIKE %s RETURNING id, title, url", (ident + "%",))
+    r = cur.fetchone(); conn.commit(); cur.close(); conn.close()
+    if not r:
+        out({"ok": False, "error": f"未找到匹配书签: {ident}"}); return
+    out({"ok": True, "deleted": {"id": str(r[0]), "title": r[1], "url": r[2]}})
+
+
 # ── 保密柜（vault_secrets，2026-12-17 老大要求）─────────────────────────
 # 独立加密存储高敏凭据/备用码：口令通过 scrypt + 随机盐派生 AES-256-GCM 密钥，
 # 数据库只存密文（salt/nonce/ciphertext），口令本身不落盘；传错口令直接验签失败。
@@ -3478,6 +3643,29 @@ def main():
     vdel.add_argument("--key", required=True)
     vdel.add_argument("--passphrase", required=True)
     vdel.set_defaults(func=cmd_vault_delete)
+
+    # ── 书签（2026-12-17）────────────────────────────────
+    badd = sub.add_parser("bookmark_add", help="新增或更新书签（按 url 幂等）")
+    badd.add_argument("--title", required=True)
+    badd.add_argument("--url", required=True)
+    badd.add_argument("--aliases", default="")
+    badd.add_argument("--tags", default="")
+    badd.add_argument("--note", default="")
+    badd.add_argument("--created_by", default="unknown-agent")
+    badd.set_defaults(func=cmd_bookmark_add)
+
+    bser = sub.add_parser("bookmark_search", help="搜索书签（关键词+语义混合）")
+    bser.add_argument("--query", required=True)
+    bser.add_argument("--top_k", type=int, default=10)
+    bser.set_defaults(func=cmd_bookmark_search)
+
+    bls = sub.add_parser("bookmark_list", help="列出所有书签")
+    bls.add_argument("--tag", default="")
+    bls.set_defaults(func=cmd_bookmark_list)
+
+    bdel = sub.add_parser("bookmark_delete", help="删除书签（支持 id/前缀 或 url）")
+    bdel.add_argument("--id", required=True)
+    bdel.set_defaults(func=cmd_bookmark_delete)
 
     si = sub.add_parser("skills_index", help="打印技能库总表（实时拼，等同 mh_tool 的「技能库总表」）")
     si.set_defaults(func=lambda a: out({"ok": True, "answer": build_skill_table()}))

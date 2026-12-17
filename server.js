@@ -472,6 +472,58 @@ function createOpenmemServer() {
       } catch (e) { return T(`删除邮件失败: ${e.message}`, true); }
     });
 
+  s.tool('mh_bookmark_add', '【书签·收藏】把常用网页/网盘/文档链接收藏到 openmem 独立 bookmarks 表（免闸门、按 url 幂等更新），支持设置多个别名/关键词（aliases）方便以后任意叫法都能搜出来。',
+    {
+      title: z.string().min(1).max(200).describe('书签主标题（如 正泰技术方案链接）'),
+      url: z.string().min(4).max(1000).describe('完整链接 URL'),
+      aliases: z.string().max(1000).optional().describe('逗号分隔的别名或搜索关键词（如 正泰图集,晋陕甘宁青210-72N组件技术方案汇总）'),
+      tags: z.string().max(500).optional().describe('逗号分隔的标签（如 正泰,光伏,技术方案）'),
+      note: z.string().max(1000).optional().describe('补充说明'),
+      created_by: z.string().max(100).optional().describe('写入的 agent 名')
+    },
+    async (p) => {
+      try {
+        const a = ['bookmark_add', '--title', p.title, '--url', p.url, '--created_by', p.created_by || 'unknown-agent'];
+        if (p.aliases) a.push('--aliases', p.aliases);
+        if (p.tags) a.push('--tags', p.tags);
+        if (p.note) a.push('--note', p.note);
+        return J(parseCore(await runCore(a, 60000)));
+      } catch (e) { return T(`添加书签失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_bookmark_search', '【书签·搜索】按关键词或语义搜索收藏的书签（搜标题/别名/标签/备注），秒返对应 URL。当老大找某份资料链接、网盘地址或方案链接时优先调这个。',
+    {
+      query: z.string().min(1).max(300).describe('搜索关键词（如 正泰图集 / 210-72N / 晋陕甘宁青）'),
+      top_k: z.number().int().min(1).max(50).default(10).describe('返回条数，默认 10')
+    },
+    async (p) => {
+      try {
+        return J(parseCore(await runCore(['bookmark_search', '--query', p.query, '--top_k', String(p.top_k || 10)], 60000)));
+      } catch (e) { return T(`搜书签失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_bookmark_list', '【书签·列表】列出所有收藏的书签（可选按单个 tag 过滤）。',
+    {
+      tag: z.string().max(100).optional().describe('可选：按标签过滤')
+    },
+    async (p) => {
+      try {
+        const a = ['bookmark_list'];
+        if (p.tag) a.push('--tag', p.tag);
+        return J(parseCore(await runCore(a, 60000)));
+      } catch (e) { return T(`列书签失败: ${e.message}`, true); }
+    });
+
+  s.tool('mh_bookmark_delete', '【书签·删除】按书签 id（或前缀）或 url 删除书签。',
+    {
+      id: z.string().min(4).max(1000).describe('书签 id/前缀 或 完整 url')
+    },
+    async (p) => {
+      try {
+        return J(parseCore(await runCore(['bookmark_delete', '--id', p.id], 60000)));
+      } catch (e) { return T(`删除书签失败: ${e.message}`, true); }
+    });
+
   s.tool('mh_dupcheck', '【存量重复体检 · 2026-09-25 加】把全库两两比一遍，列出相似度 ≥min 的**条目对**。写入闸门只管新写入，库里已经堆下的重复只能靠它扫。返回每对含双方 id/首行/分数/tier：tier=hard(≥0.88) 基本是同一件事的第二份 → 合并；tier=ask(≥0.855) 必须 mh_get 把两条原文都读完再判；tier=note 只表示"该看一眼"。🔴 铁律：**分数不配当结论** —— 实测 0.9889 的两条可以是两个不同服务的台账（同模板不同实体），0.82 的两条可以是同一件事的两份。判同判异只能读原文。台账族（source=agent-matrix 的 services/capabilities）已自动豁免，不会再来烦你。',
     {
       min: z.number().min(0.5).max(1).default(0.8).describe('相似度下限，默认 0.80；0.88 以上基本是真重复'),
